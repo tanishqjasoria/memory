@@ -3,11 +3,12 @@ use crate::graph::{
     extract_wikilinks, freshness_multiplier, normalize_link_key, spread_activation,
 };
 use crate::types::{
-    AttachmentSummary, MemoryError, MemoryRecord, MemoryStats, MemoryType, RecallHit, RecallResult,
-    RememberInput, Visibility,
+    AttachmentSummary, DEFAULT_SCOPE, IndexReport, MemoryError, MemoryRecord, MemoryStats,
+    MemoryType, RecallHit, RecallResult, RememberInput, Visibility, normalize_scope,
 };
 use chrono::Utc;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -71,6 +72,7 @@ impl MemoryEngine {
                 summary TEXT NOT NULL,
                 memory_type TEXT NOT NULL,
                 visibility INTEGER NOT NULL,
+                scope TEXT NOT NULL DEFAULT 'global',
                 source TEXT NOT NULL,
                 tags_json TEXT NOT NULL DEFAULT '[]',
                 links_json TEXT NOT NULL DEFAULT '[]',
@@ -122,6 +124,28 @@ impl MemoryEngine {
             CREATE INDEX IF NOT EXISTS idx_memory_edges_dst ON memory_edges(dst_id);
             "#,
         )?;
+        let has_scope = {
+            let mut stmt = conn.prepare("PRAGMA table_info(memory_nodes)")?;
+            let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            let mut found = false;
+            for col in cols {
+                if col? == "scope" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_scope {
+            conn.execute(
+                "ALTER TABLE memory_nodes ADD COLUMN scope TEXT NOT NULL DEFAULT 'global'",
+                [],
+            )?;
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memory_scope_active ON memory_nodes(scope, superseded_by)",
+            [],
+        )?;
         Ok(())
     }
 
@@ -134,23 +158,40 @@ impl MemoryEngine {
         input: RememberInput,
         embedding: Option<(&str, &[f32])>,
     ) -> Result<MemoryRecord, MemoryError> {
-        self.remember_internal(None, input, embedding, true)
+        self.remember_internal(None, None, input, embedding, true)
     }
 
-    /// Visibility-scoped `remember`: refuses to overwrite an existing node whose visibility exceeds
-    /// `max_scope` or any canonical `appledore:` wiki page, and clamps new node visibility to `<= max_scope`.
     pub fn remember_scoped(
         &self,
         max_scope: Visibility,
         input: RememberInput,
         embedding: Option<(&str, &[f32])>,
     ) -> Result<MemoryRecord, MemoryError> {
-        self.remember_internal(Some(max_scope), input, embedding, true)
+        self.remember_internal(Some(max_scope), None, input, embedding, true)
+    }
+
+    pub fn remember_in_scope(
+        &self,
+        max_visibility: Visibility,
+        scope: &str,
+        mut input: RememberInput,
+        embedding: Option<(&str, &[f32])>,
+    ) -> Result<MemoryRecord, MemoryError> {
+        let normalized = normalize_scope(scope);
+        input.scope = Some(normalized.clone());
+        self.remember_internal(
+            Some(max_visibility),
+            Some(&normalized),
+            input,
+            embedding,
+            true,
+        )
     }
 
     fn remember_internal(
         &self,
         max_scope: Option<Visibility>,
+        enforce_scope: Option<&str>,
         mut input: RememberInput,
         embedding: Option<(&str, &[f32])>,
         rebuild_edges: bool,
@@ -165,6 +206,14 @@ impl MemoryEngine {
         {
             input.visibility = scope;
         }
+        let scope = match enforce_scope {
+            Some(s) => normalize_scope(s),
+            None => input
+                .scope
+                .as_deref()
+                .map(normalize_scope)
+                .unwrap_or_else(|| DEFAULT_SCOPE.to_string()),
+        };
         let now = Utc::now();
         let now_str = now.to_rfc3339();
         let mut links = extract_wikilinks(&input.body);
@@ -193,12 +242,14 @@ impl MemoryEngine {
             summary,
             input.memory_type,
             input.visibility,
+            scope,
             input.source,
             input.tags,
             links,
             &now_str,
             embedding,
             max_scope,
+            enforce_scope,
         )?;
 
         self.append_plain_text_log(&rec, now)?;
@@ -208,19 +259,15 @@ impl MemoryEngine {
         Ok(rec)
     }
 
-    /// Bi-temporal update: marks `old_id_or_slug` as superseded (preserving provenance)
-    /// and writes the updated version as a new active memory node.
     pub fn supersede(
         &self,
         old_id_or_slug: &str,
         replacement: RememberInput,
         embedding: Option<(&str, &[f32])>,
     ) -> Result<(String, MemoryRecord), MemoryError> {
-        self.supersede_internal(old_id_or_slug, None, replacement, embedding)
+        self.supersede_internal(old_id_or_slug, None, &[], None, replacement, embedding)
     }
 
-    /// Bi-temporal update with visibility scope guard: refuses to supersede a node whose
-    /// visibility exceeds `max_scope` (returns identical `NotFound` to avoid existence oracles).
     pub fn supersede_scoped(
         &self,
         old_id_or_slug: &str,
@@ -228,48 +275,82 @@ impl MemoryEngine {
         replacement: RememberInput,
         embedding: Option<(&str, &[f32])>,
     ) -> Result<(String, MemoryRecord), MemoryError> {
-        self.supersede_internal(old_id_or_slug, Some(max_scope), replacement, embedding)
+        self.supersede_internal(
+            old_id_or_slug,
+            Some(max_scope),
+            &[],
+            None,
+            replacement,
+            embedding,
+        )
+    }
+
+    pub fn supersede_in_scopes(
+        &self,
+        old_id_or_slug: &str,
+        max_visibility: Visibility,
+        allowed_scopes: &[&str],
+        write_scope: &str,
+        mut replacement: RememberInput,
+        embedding: Option<(&str, &[f32])>,
+    ) -> Result<(String, MemoryRecord), MemoryError> {
+        let normalized_write = normalize_scope(write_scope);
+        replacement.scope = Some(normalized_write.clone());
+        self.supersede_internal(
+            old_id_or_slug,
+            Some(max_visibility),
+            allowed_scopes,
+            Some(&normalized_write),
+            replacement,
+            embedding,
+        )
     }
 
     fn supersede_internal(
         &self,
         old_id_or_slug: &str,
         max_scope: Option<Visibility>,
+        allowed_scopes: &[&str],
+        enforce_write_scope: Option<&str>,
         replacement: RememberInput,
         embedding: Option<(&str, &[f32])>,
     ) -> Result<(String, MemoryRecord), MemoryError> {
+        let normalized_allowed = normalize_scope_list(allowed_scopes);
         let (old_id, old_slug): (String, String) = {
             let conn = self.conn.lock().expect("memory db lock poisoned");
-            match max_scope {
-                Some(scope) => conn
-                    .query_row(
-                        "SELECT id, slug FROM memory_nodes WHERE (id = ?1 OR slug = ?1) AND superseded_by IS NULL AND visibility <= ?2",
-                        params![old_id_or_slug, scope as i64],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()?,
-                None => conn
-                    .query_row(
-                        "SELECT id, slug FROM memory_nodes WHERE (id = ?1 OR slug = ?1) AND superseded_by IS NULL",
-                        params![old_id_or_slug],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()?,
+            let mut sql = String::from(
+                "SELECT id, slug FROM memory_nodes WHERE (id = ?1 OR slug = ?1) AND superseded_by IS NULL",
+            );
+            let mut bind: Vec<SqlValue> = vec![SqlValue::from(old_id_or_slug.to_string())];
+            if let Some(scope) = max_scope {
+                bind.push(SqlValue::from(scope as i64));
+                sql.push_str(&format!(" AND visibility <= ?{}", bind.len()));
             }
-            .ok_or_else(|| {
-                MemoryError::NotFound(format!("active memory '{old_id_or_slug}'"))
-            })?
+            if !normalized_allowed.is_empty() {
+                let offset = bind.len() + 1;
+                let ph = scope_placeholders(offset, normalized_allowed.len());
+                sql.push_str(&format!(" AND scope IN ({ph})"));
+                for s in &normalized_allowed {
+                    bind.push(SqlValue::from(s.clone()));
+                }
+            }
+            conn.query_row(&sql, params_from_iter(bind), |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?
+                .ok_or_else(|| MemoryError::NotFound(format!("active memory '{old_id_or_slug}'")))?
         };
-        // Reusing the old slug would upsert the same row and then mark it superseded by itself,
-        // removing the memory entirely.
         if replacement.slug.as_deref().map(normalize_link_key) == Some(old_slug.clone()) {
             return Err(MemoryError::BadRequest(format!(
                 "replacement for '{old_slug}' must use a new slug (omit slug to auto-generate one)"
             )));
         }
 
-        // Skip intermediate edge rebuild so rebuild_edges runs once after old_id is superseded.
-        let new_rec = self.remember_internal(max_scope, replacement, embedding, false)?;
+        let new_rec = self.remember_internal(
+            max_scope,
+            enforce_write_scope,
+            replacement,
+            embedding,
+            false,
+        )?;
         {
             let conn = self.conn.lock().expect("memory db lock poisoned");
             conn.execute(
@@ -477,33 +558,133 @@ impl MemoryEngine {
                 summary,
                 memory_type,
                 visibility,
+                DEFAULT_SCOPE.to_string(),
                 source,
                 fm.tags,
                 links,
                 &now_str,
                 None,
                 None,
+                None,
             )?;
             count += 1;
         }
 
-        self.prune_deleted_wiki_pages(&present_slugs)?;
+        self.prune_deleted_source_prefix("appledore", &present_slugs)?;
         self.rebuild_edges()?;
         Ok(count)
     }
 
-    /// Delete indexed wiki nodes whose file no longer exists. Embeddings and edges cascade;
-    /// FTS rows are removed explicitly because the FTS5 table has no foreign keys.
-    fn prune_deleted_wiki_pages(
+    pub fn index_markdown_dir(
         &self,
+        source_prefix: &str,
+        root: &Path,
+        scope: &str,
+        default_visibility: Visibility,
+    ) -> Result<IndexReport, MemoryError> {
+        let prefix = normalize_link_key(source_prefix);
+        if prefix.is_empty() {
+            return Err(MemoryError::BadRequest(
+                "source_prefix cannot be empty".into(),
+            ));
+        }
+        if !root.exists() {
+            return Ok(IndexReport {
+                indexed: 0,
+                pruned: 0,
+            });
+        }
+
+        let normalized_scope = normalize_scope(scope);
+        let mut files = Vec::new();
+        collect_md_files(root, &mut files);
+        let now_str = Utc::now().to_rfc3339();
+        let mut indexed = 0usize;
+        let mut present_slugs: HashSet<String> = HashSet::new();
+
+        for path in files {
+            let Ok(rel) = path.strip_prefix(root) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().to_string();
+            let rel_slug = normalize_link_key(&rel_str);
+            let slug = format!("{prefix}/{rel_slug}");
+            present_slugs.insert(slug.clone());
+            let top_dir = rel.components().next().and_then(|c| c.as_os_str().to_str());
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let (fm, body) = parse_frontmatter(&raw);
+            if body.trim().is_empty() {
+                continue;
+            }
+            let title = fm.title.unwrap_or_else(|| {
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("untitled")
+                    .to_string()
+            });
+            let visibility = fm
+                .visibility
+                .as_deref()
+                .and_then(Visibility::from_str_loose)
+                .map(|v| v.min(default_visibility))
+                .unwrap_or(default_visibility);
+            let memory_type = fm
+                .memory_type
+                .as_deref()
+                .and_then(MemoryType::from_str_loose)
+                .unwrap_or_else(|| MemoryType::from_wiki_dir(top_dir.unwrap_or("")));
+
+            let mut links = extract_wikilinks(body);
+            for r in &fm.related {
+                for l in extract_wikilinks(r) {
+                    if !links.contains(&l) {
+                        links.push(l);
+                    }
+                }
+            }
+
+            let summary = build_summary(body, 260);
+            let source = format!("{prefix}:{rel_str}");
+
+            self.upsert_node_internal(
+                slug,
+                title,
+                body.to_string(),
+                summary,
+                memory_type,
+                visibility,
+                normalized_scope.clone(),
+                source,
+                fm.tags,
+                links,
+                &now_str,
+                None,
+                None,
+                None,
+            )?;
+            indexed += 1;
+        }
+
+        let pruned = self.prune_deleted_source_prefix(&prefix, &present_slugs)?;
+        self.rebuild_edges()?;
+        Ok(IndexReport { indexed, pruned })
+    }
+
+    fn prune_deleted_source_prefix(
+        &self,
+        source_prefix: &str,
         present_slugs: &HashSet<String>,
     ) -> Result<usize, MemoryError> {
         let conn = self.conn.lock().expect("memory db lock poisoned");
+        let pattern = format!("{source_prefix}:%");
         let stale: Vec<String> = {
             let mut stmt =
-                conn.prepare("SELECT id, slug FROM memory_nodes WHERE source LIKE 'appledore:%'")?;
-            let rows =
-                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                conn.prepare("SELECT id, slug FROM memory_nodes WHERE source LIKE ?1")?;
+            let rows = stmt.query_map(params![pattern], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
             let mut stale = Vec::new();
             for row in rows {
                 let (id, slug) = row?;
@@ -529,21 +710,23 @@ impl MemoryEngine {
         summary: String,
         memory_type: MemoryType,
         visibility: Visibility,
+        scope: String,
         source: String,
         tags: Vec<String>,
         links: Vec<String>,
         now_str: &str,
         embedding: Option<(&str, &[f32])>,
         enforce_max_scope: Option<Visibility>,
+        enforce_scope: Option<&str>,
     ) -> Result<MemoryRecord, MemoryError> {
         let tags_json = serde_json::to_string(&tags)?;
         let links_json = serde_json::to_string(&links)?;
         let tags_text = tags.join(" ");
         let conn = self.conn.lock().expect("memory db lock poisoned");
 
-        let existing: Option<(String, String, String, String, i64, String)> = conn
+        let existing: Option<(String, String, String, String, i64, String, String)> = conn
             .query_row(
-                "SELECT id, created_at, title, body, visibility, source FROM memory_nodes WHERE slug = ?1",
+                "SELECT id, created_at, title, body, visibility, scope, source FROM memory_nodes WHERE slug = ?1",
                 params![slug],
                 |r| {
                     Ok((
@@ -553,13 +736,14 @@ impl MemoryEngine {
                         r.get(3)?,
                         r.get(4)?,
                         r.get(5)?,
+                        r.get(6)?,
                     ))
                 },
             )
             .optional()?;
 
         let (id, created_at) = match existing {
-            Some((eid, c, old_title, old_body, old_vis, old_source)) => {
+            Some((eid, c, old_title, old_body, old_vis, old_scope, old_source)) => {
                 if let Some(max_scope) = enforce_max_scope
                     && (old_vis > max_scope as i64 || old_source.starts_with("appledore:"))
                 {
@@ -567,8 +751,13 @@ impl MemoryEngine {
                         "cannot overwrite protected or higher-visibility slug '{slug}'; omit slug to create a new memory"
                     )));
                 }
-                // The stored vector was computed from the old text; drop it so backfill
-                // re-embeds the new content instead of matching against stale meaning.
+                if let Some(req_scope) = enforce_scope
+                    && old_scope != normalize_scope(req_scope)
+                {
+                    return Err(MemoryError::BadRequest(format!(
+                        "cannot overwrite slug '{slug}' owned by another scope"
+                    )));
+                }
                 if old_title != title || old_body != body {
                     conn.execute(
                         "DELETE FROM memory_embeddings WHERE node_id = ?1",
@@ -578,7 +767,7 @@ impl MemoryEngine {
                 conn.execute(
                     r#"UPDATE memory_nodes
                        SET title = ?2, body = ?3, summary = ?4, memory_type = ?5, visibility = ?6,
-                           source = ?7, tags_json = ?8, links_json = ?9, reinforced_at = ?10, superseded_by = NULL
+                           scope = ?7, source = ?8, tags_json = ?9, links_json = ?10, reinforced_at = ?11, superseded_by = NULL
                        WHERE id = ?1"#,
                     params![
                         eid,
@@ -587,6 +776,7 @@ impl MemoryEngine {
                         summary,
                         memory_type.as_str(),
                         visibility as i64,
+                        scope,
                         source,
                         tags_json,
                         links_json,
@@ -600,9 +790,9 @@ impl MemoryEngine {
                 let nid = Uuid::new_v4().to_string();
                 conn.execute(
                     r#"INSERT INTO memory_nodes (
-                        id, slug, title, body, summary, memory_type, visibility, source,
+                        id, slug, title, body, summary, memory_type, visibility, scope, source,
                         tags_json, links_json, valid_from, superseded_by, reinforced_at, created_at
-                       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?11, ?11)"#,
+                       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, ?12, ?12)"#,
                     params![
                         nid,
                         slug,
@@ -611,6 +801,7 @@ impl MemoryEngine {
                         summary,
                         memory_type.as_str(),
                         visibility as i64,
+                        scope,
                         source,
                         tags_json,
                         links_json,
@@ -642,6 +833,7 @@ impl MemoryEngine {
             summary,
             memory_type,
             visibility,
+            scope,
             source,
             tags,
             links,
@@ -754,6 +946,25 @@ impl MemoryEngine {
         include_body: bool,
         query_embedding: Option<(&str, &[f32])>,
     ) -> Result<RecallResult, MemoryError> {
+        self.recall_in_scopes(
+            query,
+            channel_scope,
+            &[],
+            limit,
+            include_body,
+            query_embedding,
+        )
+    }
+
+    pub fn recall_in_scopes(
+        &self,
+        query: &str,
+        channel_scope: Visibility,
+        allowed_scopes: &[&str],
+        limit: usize,
+        include_body: bool,
+        query_embedding: Option<(&str, &[f32])>,
+    ) -> Result<RecallResult, MemoryError> {
         let fts_query = build_fts_query(query);
         if fts_query.is_empty() {
             return Err(MemoryError::BadRequest(
@@ -764,33 +975,57 @@ impl MemoryEngine {
         let conn = self.conn.lock().expect("memory db lock poisoned");
         let now = Utc::now();
         let max_vis = channel_scope as i64;
+        let scopes = normalize_scope_list(allowed_scopes);
 
-        // 1. Count how many matching active nodes are filtered out by visibility ACL
-        let filtered_out_count: usize = conn.query_row(
-            r#"SELECT COUNT(*)
-               FROM memory_fts f
-               JOIN memory_nodes n ON n.id = f.node_id
-               WHERE memory_fts MATCH ?1
-                 AND n.superseded_by IS NULL
-                 AND n.visibility > ?2"#,
-            params![fts_query, max_vis],
-            |r| r.get::<_, i64>(0),
-        )? as usize;
+        let filtered_out_count: usize = if scopes.is_empty() {
+            conn.query_row(
+                r#"SELECT COUNT(*)
+                   FROM memory_fts f
+                   JOIN memory_nodes n ON n.id = f.node_id
+                   WHERE memory_fts MATCH ?1
+                     AND n.superseded_by IS NULL
+                     AND n.visibility > ?2"#,
+                params![fts_query, max_vis],
+                |r| r.get::<_, i64>(0),
+            )? as usize
+        } else {
+            let ph = scope_placeholders(3, scopes.len());
+            let sql = format!(
+                r#"SELECT COUNT(*)
+                   FROM memory_fts f
+                   JOIN memory_nodes n ON n.id = f.node_id
+                   WHERE memory_fts MATCH ?1
+                     AND n.superseded_by IS NULL
+                     AND (n.visibility > ?2 OR n.scope NOT IN ({ph}))"#
+            );
+            let mut bind = vec![SqlValue::from(fts_query.clone()), SqlValue::from(max_vis)];
+            for s in &scopes {
+                bind.push(SqlValue::from(s.clone()));
+            }
+            conn.query_row(&sql, params_from_iter(bind), |r| r.get::<_, i64>(0))? as usize
+        };
 
-        // 2. Pull BM25 hits strictly within `n.visibility <= channel_scope`
         let mut direct_scores: HashMap<String, f64> = HashMap::new();
         {
-            let mut stmt = conn.prepare(
+            let mut sql = String::from(
                 r#"SELECT n.id, n.memory_type, n.reinforced_at, bm25(memory_fts, 0.0, 4.0, 2.0, 1.0, 2.5) AS rank
                    FROM memory_fts f
                    JOIN memory_nodes n ON n.id = f.node_id
                    WHERE memory_fts MATCH ?1
                      AND n.superseded_by IS NULL
-                     AND n.visibility <= ?2
-                   ORDER BY rank ASC
-                   LIMIT 30"#,
-            )?;
-            let rows = stmt.query_map(params![fts_query, max_vis], |r| {
+                     AND n.visibility <= ?2"#,
+            );
+            let mut bind = vec![SqlValue::from(fts_query), SqlValue::from(max_vis)];
+            if !scopes.is_empty() {
+                let ph = scope_placeholders(3, scopes.len());
+                sql.push_str(&format!(" AND n.scope IN ({ph})"));
+                for s in &scopes {
+                    bind.push(SqlValue::from(s.clone()));
+                }
+            }
+            sql.push_str(" ORDER BY rank ASC LIMIT 30");
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(bind), |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -801,25 +1036,30 @@ impl MemoryEngine {
             for r in rows {
                 let (id, mtype_s, reinforced_at, bm25_rank) = r?;
                 let mtype = MemoryType::from_str_loose(&mtype_s).unwrap_or(MemoryType::Semantic);
-                // SQLite bm25() returns negative scores (more negative = better match)
                 let base = (-bm25_rank).max(0.05);
                 let fresh = freshness_multiplier(&reinforced_at, mtype.max_age_days(), now);
                 direct_scores.insert(id, base * fresh);
             }
         }
 
-        // 3. Optional dense embedding hybrid merge (only over visibility-allowed active nodes)
         let mut used_embeddings = false;
-        // Only compare against vectors from the query's model: vectors from different models
-        // live in unrelated spaces even when their dimensions happen to match.
         if let Some((model, qvec)) = query_embedding {
-            let mut stmt = conn.prepare(
+            let mut sql = String::from(
                 r#"SELECT e.node_id, e.vec_blob, n.memory_type, n.reinforced_at
                    FROM memory_embeddings e
                    JOIN memory_nodes n ON n.id = e.node_id
                    WHERE n.superseded_by IS NULL AND n.visibility <= ?1 AND e.model = ?2"#,
-            )?;
-            let rows = stmt.query_map(params![max_vis, model], |r| {
+            );
+            let mut bind = vec![SqlValue::from(max_vis), SqlValue::from(model.to_string())];
+            if !scopes.is_empty() {
+                let ph = scope_placeholders(3, scopes.len());
+                sql.push_str(&format!(" AND n.scope IN ({ph})"));
+                for s in &scopes {
+                    bind.push(SqlValue::from(s.clone()));
+                }
+            }
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(bind), |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, Vec<u8>>(1)?,
@@ -841,18 +1081,30 @@ impl MemoryEngine {
             }
         }
 
-        // 4. Load visibility-safe undirected adjacency graph for 2-hop spreading activation
         let mut adjacency: HashMap<String, Vec<String>> = HashMap::new();
         if !direct_scores.is_empty() {
-            let mut stmt = conn.prepare(
+            let mut sql = String::from(
                 r#"SELECT e.src_id, e.dst_id
                    FROM memory_edges e
                    JOIN memory_nodes s ON s.id = e.src_id
                    JOIN memory_nodes d ON d.id = e.dst_id
                    WHERE s.superseded_by IS NULL AND d.superseded_by IS NULL
                      AND s.visibility <= ?1 AND d.visibility <= ?1"#,
-            )?;
-            let rows = stmt.query_map(params![max_vis], |r| {
+            );
+            let mut bind = vec![SqlValue::from(max_vis)];
+            if !scopes.is_empty() {
+                let ph1 = scope_placeholders(2, scopes.len());
+                let ph2 = scope_placeholders(2 + scopes.len(), scopes.len());
+                sql.push_str(&format!(" AND s.scope IN ({ph1}) AND d.scope IN ({ph2})"));
+                for s in &scopes {
+                    bind.push(SqlValue::from(s.clone()));
+                }
+                for s in &scopes {
+                    bind.push(SqlValue::from(s.clone()));
+                }
+            }
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(bind), |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })?;
             for r in rows {
@@ -879,26 +1131,54 @@ impl MemoryEngine {
         let mut hits = Vec::new();
         let now_str = now.to_rfc3339();
         for (id, score, via_hop) in ranked {
-            let row: Option<(String, String, String, String, String, i64, String)> = conn
-                .query_row(
-                    r#"SELECT slug, title, summary, body, memory_type, visibility, source
-                       FROM memory_nodes WHERE id = ?1 AND visibility <= ?2"#,
-                    params![id, max_vis],
-                    |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                            r.get(5)?,
-                            r.get(6)?,
-                        ))
-                    },
-                )
+            let mut sql = String::from(
+                r#"SELECT slug, title, summary, body, memory_type, visibility, scope, source
+                   FROM memory_nodes WHERE id = ?1 AND visibility <= ?2"#,
+            );
+            let mut bind = vec![SqlValue::from(id.clone()), SqlValue::from(max_vis)];
+            if !scopes.is_empty() {
+                let ph = scope_placeholders(3, scopes.len());
+                sql.push_str(&format!(" AND scope IN ({ph})"));
+                for s in &scopes {
+                    bind.push(SqlValue::from(s.clone()));
+                }
+            }
+            struct RecallRow {
+                slug: String,
+                title: String,
+                summary: String,
+                body: String,
+                mtype: String,
+                vis: i64,
+                scope: String,
+                source: String,
+            }
+            let row: Option<RecallRow> = conn
+                .query_row(&sql, params_from_iter(bind), |r| {
+                    Ok(RecallRow {
+                        slug: r.get(0)?,
+                        title: r.get(1)?,
+                        summary: r.get(2)?,
+                        body: r.get(3)?,
+                        mtype: r.get(4)?,
+                        vis: r.get(5)?,
+                        scope: r.get(6)?,
+                        source: r.get(7)?,
+                    })
+                })
                 .optional()?;
 
-            if let Some((slug, title, summary, body, mtype_s, vis_i, source)) = row {
+            if let Some(RecallRow {
+                slug,
+                title,
+                summary,
+                body,
+                mtype: mtype_s,
+                vis: vis_i,
+                scope,
+                source,
+            }) = row
+            {
                 if via_hop == 0 {
                     let _ = conn.execute(
                         "UPDATE memory_nodes SET reinforced_at = ?2 WHERE id = ?1",
@@ -917,6 +1197,7 @@ impl MemoryEngine {
                     memory_type: MemoryType::from_str_loose(&mtype_s)
                         .unwrap_or(MemoryType::Semantic),
                     visibility: vis,
+                    scope,
                     source,
                     score: (score * 1000.0).round() / 1000.0,
                     via_hop,
@@ -1064,6 +1345,18 @@ impl MemoryEngine {
             }
         }
 
+        let mut by_scope = HashMap::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT scope, COUNT(*) FROM memory_nodes WHERE superseded_by IS NULL GROUP BY scope",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            for r in rows {
+                let (k, c) = r?;
+                by_scope.insert(k, c as usize);
+            }
+        }
+
         Ok(MemoryStats {
             total_active,
             total_superseded,
@@ -1072,8 +1365,27 @@ impl MemoryEngine {
             total_attachments,
             by_type,
             by_visibility,
+            by_scope,
         })
     }
+}
+
+fn normalize_scope_list(scopes: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for s in scopes {
+        let norm = normalize_scope(s);
+        if !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+fn scope_placeholders(offset: usize, count: usize) -> String {
+    (0..count)
+        .map(|i| format!("?{}", offset + i))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 // ---------------------------------------------------------------------------
@@ -1197,7 +1509,11 @@ fn collect_md_files(dir: &Path, out: &mut Vec<PathBuf>) {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if name.starts_with('.') || name.starts_with('_') {
+        if name.starts_with('.')
+            || name.starts_with('_')
+            || name == "node_modules"
+            || name == "target"
+        {
             continue;
         }
         if path.is_dir() {
@@ -1227,6 +1543,7 @@ mod tests {
                     memory_type: MemoryType::Semantic,
                     visibility: Visibility::WorkSafe,
                     source: "appledore:protocols/eip-7702.md".into(),
+                    scope: None,
                     tags: vec!["ethereum".into()],
                     links: vec![],
                     slug: Some("protocols/eip-7702".into()),
@@ -1243,6 +1560,7 @@ mod tests {
                     memory_type: MemoryType::Semantic,
                     visibility: Visibility::WorkSafe,
                     source: "appledore:protocols/account-abstraction.md".into(),
+                    scope: None,
                     tags: vec!["ethereum".into()],
                     links: vec![],
                     slug: Some("protocols/account-abstraction".into()),
@@ -1259,6 +1577,7 @@ mod tests {
                     memory_type: MemoryType::Emotional,
                     visibility: Visibility::PrivateOnly,
                     source: "appledore:relationships/private-heart.md".into(),
+                    scope: None,
                     tags: vec![],
                     links: vec![],
                     slug: Some("relationships/private-heart".into()),
@@ -1301,6 +1620,7 @@ mod tests {
                     memory_type: MemoryType::Episodic,
                     visibility: Visibility::WorkSafe,
                     source: "live:telegram".into(),
+                    scope: None,
                     tags: vec!["work".into()],
                     links: vec![],
                     slug: Some("live/sprint-demo-v1".into()),
@@ -1318,6 +1638,7 @@ mod tests {
                     memory_type: MemoryType::Episodic,
                     visibility: Visibility::WorkSafe,
                     source: "live:telegram".into(),
+                    scope: None,
                     tags: vec!["work".into()],
                     links: vec![],
                     slug: Some("live/sprint-demo-v2".into()),
@@ -1370,6 +1691,7 @@ mod tests {
                     memory_type: MemoryType::Episodic,
                     visibility: Visibility::PrivateOnly,
                     source: "live:ios_app".into(),
+                    scope: None,
                     tags: vec![],
                     links: vec![],
                     slug: Some("live/private-travel".into()),
@@ -1390,6 +1712,7 @@ mod tests {
                         memory_type: MemoryType::Episodic,
                         visibility: Visibility::WorkSafe,
                         source: "live:work_discord".into(),
+                        scope: None,
                         tags: vec![],
                         links: vec![],
                         slug: None,
@@ -1410,6 +1733,7 @@ mod tests {
                     memory_type: MemoryType::Episodic,
                     visibility: Visibility::PrivateOnly,
                     source: "auto_consolidate:ios_app".into(),
+                    scope: None,
                     tags: vec![],
                     links: vec![],
                     slug: None,
@@ -1439,6 +1763,7 @@ mod tests {
             memory_type: MemoryType::Semantic,
             visibility: Visibility::PrivateOnly,
             source: "live:test".into(),
+            scope: None,
             tags: vec![],
             links: vec![],
             slug: Some(slug.into()),
@@ -1603,6 +1928,7 @@ mod tests {
                 memory_type: MemoryType::Semantic,
                 visibility: Visibility::PublicSafe,
                 source: "live:work_discord".into(),
+                scope: None,
                 tags: vec![],
                 links: vec![],
                 slug: Some("protocols/crlf-secret".into()),
@@ -1610,5 +1936,166 @@ mod tests {
             None,
         );
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn named_scopes_isolate_recall_graph_hops_and_writes() {
+        let engine = MemoryEngine::open_in_memory(None).unwrap();
+
+        let mut a = live_input(
+            "fraud/case-a",
+            "Fraud Case A",
+            "Card testing cluster referencing [[Secret Bridge]].",
+        );
+        a.visibility = Visibility::WorkSafe;
+        engine
+            .remember_in_scope(Visibility::WorkSafe, "fraud-ops", a, None)
+            .unwrap();
+
+        let mut bridge = live_input(
+            "personal/secret-bridge",
+            "Secret Bridge",
+            "Links to [[Fraud Hidden]] from personal scope.",
+        );
+        bridge.visibility = Visibility::WorkSafe;
+        engine
+            .remember_in_scope(Visibility::WorkSafe, "personal", bridge, None)
+            .unwrap();
+
+        let mut hidden = live_input(
+            "fraud/hidden",
+            "Fraud Hidden",
+            "Unrelated keyword target reachable only via personal bridge.",
+        );
+        hidden.visibility = Visibility::WorkSafe;
+        engine
+            .remember_in_scope(Visibility::WorkSafe, "fraud-ops", hidden, None)
+            .unwrap();
+
+        let res = engine
+            .recall_in_scopes(
+                "card testing",
+                Visibility::PrivateOnly,
+                &["fraud-ops"],
+                10,
+                false,
+                None,
+            )
+            .unwrap();
+        let slugs: Vec<&str> = res.hits.iter().map(|h| h.slug.as_str()).collect();
+        assert!(slugs.contains(&"fraud/case-a"));
+        assert!(!slugs.contains(&"personal/secret-bridge"));
+        assert!(!slugs.contains(&"fraud/hidden"));
+
+        let cross_overwrite = engine.remember_in_scope(
+            Visibility::PrivateOnly,
+            "fraud-ops",
+            live_input("personal/secret-bridge", "Hijack", "Attempt overwrite"),
+            None,
+        );
+        assert!(cross_overwrite.is_err());
+
+        let cross_supersede = engine.supersede_in_scopes(
+            "personal/secret-bridge",
+            Visibility::PrivateOnly,
+            &["fraud-ops"],
+            "fraud-ops",
+            live_input("fraud/new-bridge", "Hijack", "Attempt supersede"),
+            None,
+        );
+        assert!(cross_supersede.is_err());
+
+        let (_old_id, replaced) = engine
+            .supersede_in_scopes(
+                "fraud/case-a",
+                Visibility::WorkSafe,
+                &["fraud-ops"],
+                "fraud-ops",
+                live_input(
+                    "fraud/case-a-v2",
+                    "Fraud Case A",
+                    "Updated card testing cluster.",
+                ),
+                None,
+            )
+            .unwrap();
+        assert_eq!(replaced.scope, "fraud-ops");
+        assert_eq!(engine.stats().unwrap().by_scope.get("fraud-ops"), Some(&2));
+    }
+
+    #[test]
+    fn index_markdown_dir_indexes_updates_and_prunes_independently() {
+        let dir = tempdir().unwrap();
+        let fraud_dir = dir.path().join("fraud");
+        let docs_dir = dir.path().join("docs");
+        std::fs::create_dir_all(&fraud_dir).unwrap();
+        std::fs::create_dir_all(&docs_dir).unwrap();
+
+        std::fs::write(
+            fraud_dir.join("sardine.md"),
+            "---\ntitle: Sardine Rules\ntype: procedural\n---\n\nAlways check shadow mode before enforcing.",
+        )
+        .unwrap();
+        std::fs::write(
+            fraud_dir.join("obsolete.md"),
+            "Old dispute checklist to be removed.",
+        )
+        .unwrap();
+        std::fs::write(
+            docs_dir.join("arch.md"),
+            "Architecture overview for cash backend.",
+        )
+        .unwrap();
+
+        let engine = MemoryEngine::open_in_memory(None).unwrap();
+        assert!(
+            engine
+                .index_markdown_dir("", &fraud_dir, "fraud-ops", Visibility::WorkSafe)
+                .is_err()
+        );
+
+        let r1 = engine
+            .index_markdown_dir("fraud-notes", &fraud_dir, "fraud-ops", Visibility::WorkSafe)
+            .unwrap();
+        assert_eq!(r1.indexed, 2);
+        assert_eq!(r1.pruned, 0);
+
+        let r2 = engine
+            .index_markdown_dir("repo-docs", &docs_dir, "cash-be", Visibility::WorkSafe)
+            .unwrap();
+        assert_eq!(r2.indexed, 1);
+
+        std::fs::remove_file(fraud_dir.join("obsolete.md")).unwrap();
+        let r3 = engine
+            .index_markdown_dir("fraud-notes", &fraud_dir, "fraud-ops", Visibility::WorkSafe)
+            .unwrap();
+        assert_eq!(r3.indexed, 1);
+        assert_eq!(r3.pruned, 1);
+
+        let fraud_hits = engine
+            .recall_in_scopes(
+                "shadow mode",
+                Visibility::WorkSafe,
+                &["fraud-ops"],
+                5,
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(fraud_hits.hits.len(), 1);
+        assert_eq!(fraud_hits.hits[0].scope, "fraud-ops");
+
+        let docs_hits = engine
+            .recall_in_scopes(
+                "architecture cash",
+                Visibility::WorkSafe,
+                &["cash-be"],
+                5,
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(docs_hits.hits.len(), 1);
+        assert_eq!(docs_hits.hits[0].scope, "cash-be");
     }
 }

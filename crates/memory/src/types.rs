@@ -122,6 +122,17 @@ impl MemoryType {
     }
 }
 
+pub const DEFAULT_SCOPE: &str = "global";
+
+pub fn normalize_scope(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        DEFAULT_SCOPE.to_string()
+    } else {
+        trimmed
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryRecord {
     pub id: String,
@@ -131,9 +142,10 @@ pub struct MemoryRecord {
     pub summary: String,
     pub memory_type: MemoryType,
     pub visibility: Visibility,
-    pub source: String, // e.g. "appledore:protocols/eip-7702.md" | "live:telegram_dm"
+    pub scope: String,
+    pub source: String,
     pub tags: Vec<String>,
-    pub links: Vec<String>, // [[wikilinks]] extracted from content/frontmatter
+    pub links: Vec<String>,
     pub valid_from: String,
     pub superseded_by: Option<String>,
     pub reinforced_at: String,
@@ -147,6 +159,8 @@ pub struct RememberInput {
     pub memory_type: MemoryType,
     pub visibility: Visibility,
     pub source: String,
+    #[serde(default)]
+    pub scope: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
@@ -162,11 +176,18 @@ pub struct RecallHit {
     pub title: String,
     pub memory_type: MemoryType,
     pub visibility: Visibility,
+    pub scope: String,
     pub source: String,
     pub score: f64,
-    pub via_hop: u8, // 0 = direct hit, 1 = 1-hop wikilink neighbor, 2 = 2-hop neighbor
+    pub via_hop: u8,
     pub snippet: String,
     pub body: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexReport {
+    pub indexed: usize,
+    pub pruned: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,6 +208,7 @@ pub struct MemoryStats {
     pub total_attachments: usize,
     pub by_type: std::collections::HashMap<String, usize>,
     pub by_visibility: std::collections::HashMap<String, usize>,
+    pub by_scope: std::collections::HashMap<String, usize>,
 }
 
 /// ADR-003: Structured summary persisted alongside raw attachment paths so follow-up
