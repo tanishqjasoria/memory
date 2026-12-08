@@ -1,0 +1,17 @@
+# Rust
+/target
+Cargo.lock
+
+# Runtime state & secrets
+.env
+.env.*
+!.env.example
+data/
+*.db
+*.db-shm
+*.db-wal
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
