@@ -1,10 +1,13 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use melange_memory::{EmbeddingBackend, MemoryEngine};
+use melange_memory::{MemoryType, RememberInput, Visibility};
 use memory_server::config::{Config, LlmConfig};
+use memory_server::consolidate::{ReplayOptions, parse_extraction_json, replay_transcripts};
 use memory_server::http::build_router;
 use memory_server::llm::{LlmBackend, LlmError};
 use memory_server::mcp::AppState;
+use memory_server::transcripts::{Harness, parse_transcript};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tempfile::tempdir;
@@ -349,4 +352,199 @@ path = "/tmp"
     )
     .unwrap();
     assert!(empty_name.validate().is_err());
+}
+
+#[test]
+fn transcript_parsers_handle_claude_antigravity_and_pi() {
+    let dir = tempdir().unwrap();
+
+    let claude_file = dir.path().join("claude.jsonl");
+    std::fs::write(
+        &claude_file,
+        concat!(
+            "{\"type\":\"user\",\"cwd\":\"/repo\",\"timestamp\":\"2026-12-01T00:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Why did rule 42 fire?\"}}\n",
+            "{\"type\":\"assistant\",\"isSidechain\":true,\"message\":{\"role\":\"assistant\",\"content\":\"sidechain ignored\"}}\n",
+            "{\"type\":\"assistant\",\"timestamp\":\"2026-12-01T00:00:05Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"...\"},{\"type\":\"text\",\"text\":\"Rule 42 uses 7d velocity.\"}]}}\n"
+        ),
+    )
+    .unwrap();
+    let parsed_c = parse_transcript(Harness::Claude, &claude_file, 0).unwrap();
+    assert_eq!(parsed_c.cwd.as_deref(), Some("/repo"));
+    assert_eq!(parsed_c.turns.len(), 2);
+    assert_eq!(parsed_c.turns[1].text, "Rule 42 uses 7d velocity.");
+
+    let agy_file = dir.path().join("transcript.jsonl");
+    std::fs::write(
+        &agy_file,
+        concat!(
+            "{\"type\":\"USER_INPUT\",\"content\":\"Check dispute 99\",\"created_at\":\"2026-12-01T00:00:00Z\"}\n",
+            "{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{}]}\n",
+            "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Dispute 99 is 10.4 fraud.\",\"created_at\":\"2026-12-01T00:00:02Z\"}\n"
+        ),
+    )
+    .unwrap();
+    let parsed_a = parse_transcript(Harness::Antigravity, &agy_file, 0).unwrap();
+    assert_eq!(parsed_a.turns.len(), 2);
+    assert_eq!(parsed_a.turns[1].role, "assistant");
+
+    let pi_file = dir.path().join("pi.jsonl");
+    std::fs::write(
+        &pi_file,
+        concat!(
+            "{\"type\":\"session\",\"cwd\":\"/work/fraud\",\"id\":\"s1\"}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Verify refund hold\"}]}}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":\"Use 21d hold.\"}}\n"
+        ),
+    )
+    .unwrap();
+    let parsed_p = parse_transcript(Harness::Pi, &pi_file, 0).unwrap();
+    assert_eq!(parsed_p.cwd.as_deref(), Some("/work/fraud"));
+    assert_eq!(parsed_p.turns.len(), 2);
+
+    let incremental = parse_transcript(Harness::Pi, &pi_file, 2).unwrap();
+    assert_eq!(incremental.turns.len(), 1);
+    assert_eq!(incremental.turns[0].text, "Use 21d hold.");
+}
+
+#[tokio::test]
+async fn replay_consolidator_auto_supersedes_facts_and_queues_procedures() {
+    let dir = tempdir().unwrap();
+    let transcript_file = dir.path().join("session.jsonl");
+    std::fs::write(
+        &transcript_file,
+        concat!(
+            "{\"type\":\"USER_INPUT\",\"content\":\"Actually Rain force-capture hold is 21 days now, not 14.\"}\n",
+            "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Got it, I will check Rain webhook logs before filing Linear tickets.\"}\n"
+        ),
+    )
+    .unwrap();
+
+    let mock_llm_json = r#"```json
+{
+  "facts": [
+    {
+      "title": "Rain Force-Capture Hold",
+      "body": "Rain force-capture hold period is 21 days.",
+      "memory_type": "semantic",
+      "tags": ["rain", "fraud"],
+      "supersedes_slug": "fraud/rain-hold-old"
+    }
+  ],
+  "procedures": [
+    {
+      "title": "Rain Webhook Check Before Ticket",
+      "body": "Always verify Rain webhook delivery logs before filing a missing-webhook Linear ticket.",
+      "tags": ["fraud-ops", "rain"],
+      "supersedes_slug": null,
+      "rationale": "User corrected escalation sequence"
+    }
+  ]
+}
+```"#;
+
+    let mut state = test_state(None, dir.path(), dir.path());
+    state.llm = LlmBackend::from_config(&LlmConfig {
+        backend: "cli".into(),
+        command: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            format!("cat >/dev/null; printf '%s' '{}'", mock_llm_json),
+        ],
+        timeout_secs: 10,
+        api_base: None,
+        api_key: None,
+        model: None,
+    })
+    .unwrap();
+
+    state
+        .engine
+        .remember_in_scope(
+            Visibility::WorkSafe,
+            "fraud-ops",
+            RememberInput {
+                title: "Rain Force-Capture Hold".into(),
+                body: "Rain force-capture hold period is 14 days.".into(),
+                memory_type: MemoryType::Semantic,
+                visibility: Visibility::WorkSafe,
+                source: "seed".into(),
+                scope: Some("fraud-ops".into()),
+                tags: vec!["rain".into()],
+                links: vec![],
+                slug: Some("fraud/rain-hold-old".into()),
+            },
+            None,
+        )
+        .unwrap();
+
+    let opts = ReplayOptions {
+        harness: Harness::Antigravity,
+        path: transcript_file.clone(),
+        scope: "fraud-ops".into(),
+        visibility: Visibility::WorkSafe,
+        path_filter: None,
+        limit: None,
+        min_turns: 2,
+        dry_run: false,
+    };
+
+    let rep1 = replay_transcripts(&state, &opts).await.unwrap();
+    assert_eq!(rep1.files_processed, 1);
+    assert_eq!(rep1.facts_superseded, 1);
+    assert_eq!(rep1.facts_created, 0);
+    assert_eq!(rep1.procedures_queued, 1);
+
+    let rep2 = replay_transcripts(&state, &opts).await.unwrap();
+    assert_eq!(rep2.files_skipped_unchanged, 1);
+    assert_eq!(rep2.files_processed, 0);
+
+    let recall = state
+        .engine
+        .recall_in_scopes(
+            "force-capture hold",
+            Visibility::WorkSafe,
+            &["fraud-ops"],
+            5,
+            true,
+            None,
+        )
+        .unwrap();
+    assert_eq!(recall.hits.len(), 1);
+    assert!(recall.hits[0].body.as_deref().unwrap().contains("21 days"));
+
+    let app = build_router(state);
+    let (_, list_resp) = post_mcp(
+        &app,
+        None,
+        Some("fraud-ops"),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": { "name": "memory_review_list", "arguments": {} }
+        }),
+    )
+    .await;
+    let queued: Value =
+        serde_json::from_str(list_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let proc_id = queued[0]["id"].as_str().unwrap().to_string();
+
+    let (_, approve_resp) = post_mcp(
+        &app,
+        None,
+        Some("fraud-ops"),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_review_decide",
+                "arguments": { "id": proc_id, "decision": "approve" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(approve_resp["result"]["isError"], false);
+
+    assert!(parse_extraction_json("not json at all").is_err());
 }

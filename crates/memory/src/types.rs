@@ -223,3 +223,44 @@ pub struct AttachmentSummary {
     pub visibility: Visibility,
     pub created_at: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IngestionWatermark {
+    pub source_path: String,
+    pub harness: String,
+    pub last_line: usize,
+    pub last_mtime_secs: i64,
+    pub scope: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueueProcedureInput {
+    pub title: String,
+    pub body: String,
+    pub scope: String,
+    pub visibility: Visibility,
+    pub source: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub supersedes_slug: Option<String>,
+    #[serde(default)]
+    pub rationale: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingProcedure {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    pub scope: String,
+    pub visibility: Visibility,
+    pub source: String,
+    pub tags: Vec<String>,
+    pub supersedes_slug: Option<String>,
+    pub rationale: String,
+    pub status: String,
+    pub created_at: String,
+    pub decided_at: Option<String>,
+}

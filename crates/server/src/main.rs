@@ -1,9 +1,11 @@
 use clap::{Parser, Subcommand};
-use melange_memory::MemoryEngine;
-use memory_server::config::Config;
+use melange_memory::{MemoryEngine, Visibility};
+use memory_server::config::{Config, expand_tilde};
+use memory_server::consolidate::{ReplayOptions, replay_transcripts};
 use memory_server::http::build_router;
 use memory_server::llm::LlmBackend;
 use memory_server::mcp::{AppState, index_sources, serve_stdio};
+use memory_server::transcripts::Harness;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -43,7 +45,51 @@ enum Command {
         #[arg(short, long)]
         body: bool,
     },
+    Replay {
+        #[arg(long)]
+        harness: String,
+        #[arg(long)]
+        path: String,
+        #[arg(long, default_value = "global")]
+        scope: String,
+        #[arg(long, default_value = "work_safe")]
+        visibility: String,
+        #[arg(long)]
+        filter: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long, default_value_t = 2)]
+        min_turns: usize,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Review {
+        #[command(subcommand)]
+        action: ReviewAction,
+    },
     Stats,
+}
+
+#[derive(Subcommand)]
+enum ReviewAction {
+    List {
+        #[arg(long, default_value = "default")]
+        policy: String,
+        #[arg(long, default_value = "pending")]
+        status: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    Approve {
+        id: String,
+        #[arg(long, default_value = "default")]
+        policy: String,
+    },
+    Reject {
+        id: String,
+        #[arg(long, default_value = "default")]
+        policy: String,
+    },
 }
 
 #[tokio::main]
@@ -123,6 +169,84 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
+        Command::Replay {
+            harness,
+            path,
+            scope,
+            visibility,
+            filter,
+            limit,
+            min_turns,
+            dry_run,
+        } => {
+            let parsed_harness = Harness::from_str_loose(&harness).ok_or_else(|| {
+                format!("unknown harness '{harness}' (expected claude, antigravity, or pi)")
+            })?;
+            let vis = Visibility::from_str_loose(&visibility)
+                .ok_or_else(|| format!("invalid visibility '{visibility}'"))?;
+            let opts = ReplayOptions {
+                harness: parsed_harness,
+                path: expand_tilde(&path),
+                scope,
+                visibility: vis,
+                path_filter: filter,
+                limit,
+                min_turns,
+                dry_run,
+            };
+            let report = replay_transcripts(&state, &opts).await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Command::Review { action } => match action {
+            ReviewAction::List {
+                policy,
+                status,
+                limit,
+            } => {
+                let resolved = state.config.resolve_policy(&policy)?;
+                let scope_refs: Vec<&str> =
+                    resolved.read_scopes.iter().map(String::as_str).collect();
+                let items =
+                    state
+                        .engine
+                        .list_pending_procedures(&scope_refs, Some(&status), limit)?;
+                println!("{}", serde_json::to_string_pretty(&items)?);
+            }
+            ReviewAction::Approve { id, policy } => {
+                let resolved = state.config.resolve_policy(&policy)?;
+                let scope_refs: Vec<&str> =
+                    resolved.read_scopes.iter().map(String::as_str).collect();
+                let (proc_item, rec) =
+                    state
+                        .engine
+                        .approve_procedure(&id, resolved.visibility, &scope_refs, None)?;
+                if state.embedder.is_enabled() {
+                    let excerpt: String = rec.body.chars().take(1800).collect();
+                    let text = format!("{}\n\n{}", rec.title, excerpt);
+                    if let Ok(Some(vec)) = state.embedder.embed(&text).await {
+                        let _ = state.engine.upsert_embedding(
+                            &rec.id,
+                            state.embedder.model_name(),
+                            &vec,
+                        );
+                    }
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "procedure": proc_item,
+                        "memory": rec,
+                    }))?
+                );
+            }
+            ReviewAction::Reject { id, policy } => {
+                let resolved = state.config.resolve_policy(&policy)?;
+                let scope_refs: Vec<&str> =
+                    resolved.read_scopes.iter().map(String::as_str).collect();
+                let proc_item = state.engine.reject_procedure(&id, &scope_refs)?;
+                println!("{}", serde_json::to_string_pretty(&proc_item)?);
+            }
+        },
         Command::Stats => {
             let stats = state.engine.stats()?;
             println!("{}", serde_json::to_string_pretty(&stats)?);

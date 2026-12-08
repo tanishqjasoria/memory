@@ -146,6 +146,8 @@ async fn handle_tool_call(
         "memory_supersede" => tool_supersede(state, policy, &args).await,
         "memory_index" => tool_index(state, &args).await,
         "memory_stats" => tool_stats(state),
+        "memory_review_list" => tool_review_list(state, policy, &args),
+        "memory_review_decide" => tool_review_decide(state, policy, &args).await,
         other => return jsonrpc_error(id, -32602, &format!("unknown tool: {other}")),
     };
 
@@ -351,6 +353,67 @@ fn tool_stats(state: &AppState) -> Result<Value, String> {
     serde_json::to_value(stats).map_err(|e| e.to_string())
 }
 
+fn tool_review_list(
+    state: &AppState,
+    policy: &ResolvedPolicy,
+    args: &Value,
+) -> Result<Value, String> {
+    let status = args
+        .get("status")
+        .and_then(Value::as_str)
+        .or(Some("pending"));
+    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+    let effective_scopes = resolve_effective_read_scopes(policy, args.get("scopes"))?;
+    let scope_refs: Vec<&str> = effective_scopes.iter().map(String::as_str).collect();
+    let items = state
+        .engine
+        .list_pending_procedures(&scope_refs, status, limit)
+        .map_err(|e| e.to_string())?;
+    serde_json::to_value(items).map_err(|e| e.to_string())
+}
+
+async fn tool_review_decide(
+    state: &AppState,
+    policy: &ResolvedPolicy,
+    args: &Value,
+) -> Result<Value, String> {
+    let id = args
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing required parameter 'id'".to_string())?;
+    let decision = args
+        .get("decision")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing required parameter 'decision'".to_string())?;
+    let scope_refs: Vec<&str> = policy.read_scopes.iter().map(String::as_str).collect();
+
+    match decision.trim().to_ascii_lowercase().as_str() {
+        "approve" => {
+            let (proc_item, mut rec) = state
+                .engine
+                .approve_procedure(id, policy.visibility, &scope_refs, None)
+                .map_err(|e| e.to_string())?;
+            if let Some(vec) = maybe_embed(&state.embedder, &rec.title, &rec.body).await {
+                let _ = state
+                    .engine
+                    .upsert_embedding(&rec.id, state.embedder.model_name(), &vec);
+                rec.reinforced_at = rec.reinforced_at.clone();
+            }
+            Ok(json!({ "procedure": proc_item, "memory": rec }))
+        }
+        "reject" => {
+            let proc_item = state
+                .engine
+                .reject_procedure(id, &scope_refs)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "procedure": proc_item }))
+        }
+        other => Err(format!(
+            "invalid decision '{other}'; expected 'approve' or 'reject'"
+        )),
+    }
+}
+
 fn resolve_effective_read_scopes(
     policy: &ResolvedPolicy,
     requested: Option<&Value>,
@@ -487,6 +550,30 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {}
+            }
+        },
+        {
+            "name": "memory_review_list",
+            "description": "List queued procedural rules awaiting review (or already decided), clamped to the active policy's allowed scopes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+                    "scopes": { "type": "array", "items": { "type": "string" } },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+                }
+            }
+        },
+        {
+            "name": "memory_review_decide",
+            "description": "Approve or reject a queued procedural rule by id. Approving promotes it into active memory (superseding if specified).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "decision": { "type": "string", "enum": ["approve", "reject"] }
+                },
+                "required": ["id", "decision"]
             }
         }
     ])

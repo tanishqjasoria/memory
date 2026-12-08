@@ -3,8 +3,9 @@ use crate::graph::{
     extract_wikilinks, freshness_multiplier, normalize_link_key, spread_activation,
 };
 use crate::types::{
-    AttachmentSummary, DEFAULT_SCOPE, IndexReport, MemoryError, MemoryRecord, MemoryStats,
-    MemoryType, RecallHit, RecallResult, RememberInput, Visibility, normalize_scope,
+    AttachmentSummary, DEFAULT_SCOPE, IndexReport, IngestionWatermark, MemoryError, MemoryRecord,
+    MemoryStats, MemoryType, PendingProcedure, QueueProcedureInput, RecallHit, RecallResult,
+    RememberInput, Visibility, normalize_scope,
 };
 use chrono::Utc;
 use rusqlite::types::Value as SqlValue;
@@ -118,10 +119,35 @@ impl MemoryEngine {
                 created_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS ingestion_watermarks (
+                source_path TEXT PRIMARY KEY,
+                harness TEXT NOT NULL,
+                last_line INTEGER NOT NULL,
+                last_mtime_secs INTEGER NOT NULL,
+                scope TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS pending_procedures (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                visibility INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                supersedes_slug TEXT,
+                rationale TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL,
+                decided_at TEXT
+            );
+
             CREATE INDEX IF NOT EXISTS idx_memory_vis_active ON memory_nodes(visibility, superseded_by);
             CREATE INDEX IF NOT EXISTS idx_memory_slug ON memory_nodes(slug);
             CREATE INDEX IF NOT EXISTS idx_memory_edges_src ON memory_edges(src_id);
             CREATE INDEX IF NOT EXISTS idx_memory_edges_dst ON memory_edges(dst_id);
+            CREATE INDEX IF NOT EXISTS idx_pending_proc_status ON pending_procedures(status, scope);
             "#,
         )?;
         let has_scope = {
@@ -1367,6 +1393,291 @@ impl MemoryEngine {
             by_visibility,
             by_scope,
         })
+    }
+
+    pub fn get_watermark(
+        &self,
+        source_path: &str,
+    ) -> Result<Option<IngestionWatermark>, MemoryError> {
+        let conn = self.conn.lock().expect("memory db lock poisoned");
+        let rec = conn
+            .query_row(
+                r#"SELECT source_path, harness, last_line, last_mtime_secs, scope, updated_at
+                   FROM ingestion_watermarks WHERE source_path = ?1"#,
+                params![source_path],
+                |r| {
+                    Ok(IngestionWatermark {
+                        source_path: r.get(0)?,
+                        harness: r.get(1)?,
+                        last_line: r.get::<_, i64>(2)? as usize,
+                        last_mtime_secs: r.get(3)?,
+                        scope: r.get(4)?,
+                        updated_at: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(rec)
+    }
+
+    pub fn upsert_watermark(&self, wm: &IngestionWatermark) -> Result<(), MemoryError> {
+        let conn = self.conn.lock().expect("memory db lock poisoned");
+        conn.execute(
+            r#"INSERT OR REPLACE INTO ingestion_watermarks
+               (source_path, harness, last_line, last_mtime_secs, scope, updated_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6)"#,
+            params![
+                wm.source_path,
+                wm.harness,
+                wm.last_line as i64,
+                wm.last_mtime_secs,
+                normalize_scope(&wm.scope),
+                wm.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn queue_procedure(
+        &self,
+        input: QueueProcedureInput,
+    ) -> Result<PendingProcedure, MemoryError> {
+        if input.title.trim().is_empty() || input.body.trim().is_empty() {
+            return Err(MemoryError::BadRequest(
+                "procedure title and body cannot be empty".into(),
+            ));
+        }
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        let scope = normalize_scope(&input.scope);
+        let tags_json = serde_json::to_string(&input.tags)?;
+        let conn = self.conn.lock().expect("memory db lock poisoned");
+        conn.execute(
+            r#"INSERT INTO pending_procedures (
+                id, title, body, scope, visibility, source, tags_json,
+                supersedes_slug, rationale, status, created_at, decided_at
+               ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10, NULL)"#,
+            params![
+                id,
+                input.title,
+                input.body,
+                scope,
+                input.visibility as i64,
+                input.source,
+                tags_json,
+                input.supersedes_slug,
+                input.rationale,
+                now,
+            ],
+        )?;
+        Ok(PendingProcedure {
+            id,
+            title: input.title,
+            body: input.body,
+            scope,
+            visibility: input.visibility,
+            source: input.source,
+            tags: input.tags,
+            supersedes_slug: input.supersedes_slug,
+            rationale: input.rationale,
+            status: "pending".into(),
+            created_at: now,
+            decided_at: None,
+        })
+    }
+
+    pub fn list_pending_procedures(
+        &self,
+        allowed_scopes: &[&str],
+        status: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<PendingProcedure>, MemoryError> {
+        let conn = self.conn.lock().expect("memory db lock poisoned");
+        let scopes = normalize_scope_list(allowed_scopes);
+        let mut sql = String::from(
+            r#"SELECT id, title, body, scope, visibility, source, tags_json,
+                      supersedes_slug, rationale, status, created_at, decided_at
+               FROM pending_procedures WHERE 1=1"#,
+        );
+        let mut bind: Vec<SqlValue> = Vec::new();
+        if let Some(st) = status {
+            bind.push(SqlValue::from(st.to_string()));
+            sql.push_str(&format!(" AND status = ?{}", bind.len()));
+        }
+        if !scopes.is_empty() {
+            let offset = bind.len() + 1;
+            let ph = scope_placeholders(offset, scopes.len());
+            sql.push_str(&format!(" AND scope IN ({ph})"));
+            for s in &scopes {
+                bind.push(SqlValue::from(s.clone()));
+            }
+        }
+        bind.push(SqlValue::from(limit.clamp(1, 200) as i64));
+        sql.push_str(&format!(" ORDER BY created_at DESC LIMIT ?{}", bind.len()));
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bind), |r| {
+            let tags_s: String = r.get(6)?;
+            let vis_i: i64 = r.get(4)?;
+            let visibility = match vis_i {
+                0 => Visibility::PublicSafe,
+                1 => Visibility::WorkSafe,
+                _ => Visibility::PrivateOnly,
+            };
+            Ok(PendingProcedure {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                body: r.get(2)?,
+                scope: r.get(3)?,
+                visibility,
+                source: r.get(5)?,
+                tags: serde_json::from_str(&tags_s).unwrap_or_default(),
+                supersedes_slug: r.get(7)?,
+                rationale: r.get(8)?,
+                status: r.get(9)?,
+                created_at: r.get(10)?,
+                decided_at: r.get(11)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn approve_procedure(
+        &self,
+        id: &str,
+        max_visibility: Visibility,
+        allowed_scopes: &[&str],
+        embedding: Option<(&str, &[f32])>,
+    ) -> Result<(PendingProcedure, MemoryRecord), MemoryError> {
+        let mut proc_item = self.load_pending_procedure(id, allowed_scopes)?;
+        if proc_item.status != "pending" {
+            return Err(MemoryError::BadRequest(format!(
+                "procedure '{id}' is already {}",
+                proc_item.status
+            )));
+        }
+        if proc_item.visibility > max_visibility {
+            return Err(MemoryError::NotFound(format!("pending procedure '{id}'")));
+        }
+
+        let input = RememberInput {
+            title: proc_item.title.clone(),
+            body: proc_item.body.clone(),
+            memory_type: MemoryType::Procedural,
+            visibility: proc_item.visibility,
+            source: proc_item.source.clone(),
+            scope: Some(proc_item.scope.clone()),
+            tags: proc_item.tags.clone(),
+            links: vec![],
+            slug: None,
+        };
+
+        let rec = if let Some(target) = proc_item.supersedes_slug.as_deref() {
+            match self.supersede_in_scopes(
+                target,
+                max_visibility,
+                allowed_scopes,
+                &proc_item.scope,
+                input.clone(),
+                embedding,
+            ) {
+                Ok((_, rec)) => rec,
+                Err(MemoryError::NotFound(_)) => {
+                    self.remember_in_scope(max_visibility, &proc_item.scope, input, embedding)?
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            self.remember_in_scope(max_visibility, &proc_item.scope, input, embedding)?
+        };
+
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = self.conn.lock().expect("memory db lock poisoned");
+            conn.execute(
+                "UPDATE pending_procedures SET status = 'approved', decided_at = ?2 WHERE id = ?1",
+                params![id, now],
+            )?;
+        }
+        proc_item.status = "approved".into();
+        proc_item.decided_at = Some(now);
+        Ok((proc_item, rec))
+    }
+
+    pub fn reject_procedure(
+        &self,
+        id: &str,
+        allowed_scopes: &[&str],
+    ) -> Result<PendingProcedure, MemoryError> {
+        let mut proc_item = self.load_pending_procedure(id, allowed_scopes)?;
+        if proc_item.status != "pending" {
+            return Err(MemoryError::BadRequest(format!(
+                "procedure '{id}' is already {}",
+                proc_item.status
+            )));
+        }
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = self.conn.lock().expect("memory db lock poisoned");
+            conn.execute(
+                "UPDATE pending_procedures SET status = 'rejected', decided_at = ?2 WHERE id = ?1",
+                params![id, now],
+            )?;
+        }
+        proc_item.status = "rejected".into();
+        proc_item.decided_at = Some(now);
+        Ok(proc_item)
+    }
+
+    fn load_pending_procedure(
+        &self,
+        id: &str,
+        allowed_scopes: &[&str],
+    ) -> Result<PendingProcedure, MemoryError> {
+        let conn = self.conn.lock().expect("memory db lock poisoned");
+        let scopes = normalize_scope_list(allowed_scopes);
+        let mut sql = String::from(
+            r#"SELECT id, title, body, scope, visibility, source, tags_json,
+                      supersedes_slug, rationale, status, created_at, decided_at
+               FROM pending_procedures WHERE id = ?1"#,
+        );
+        let mut bind = vec![SqlValue::from(id.to_string())];
+        if !scopes.is_empty() {
+            let ph = scope_placeholders(2, scopes.len());
+            sql.push_str(&format!(" AND scope IN ({ph})"));
+            for s in &scopes {
+                bind.push(SqlValue::from(s.clone()));
+            }
+        }
+        conn.query_row(&sql, params_from_iter(bind), |r| {
+            let tags_s: String = r.get(6)?;
+            let vis_i: i64 = r.get(4)?;
+            let visibility = match vis_i {
+                0 => Visibility::PublicSafe,
+                1 => Visibility::WorkSafe,
+                _ => Visibility::PrivateOnly,
+            };
+            Ok(PendingProcedure {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                body: r.get(2)?,
+                scope: r.get(3)?,
+                visibility,
+                source: r.get(5)?,
+                tags: serde_json::from_str(&tags_s).unwrap_or_default(),
+                supersedes_slug: r.get(7)?,
+                rationale: r.get(8)?,
+                status: r.get(9)?,
+                created_at: r.get(10)?,
+                decided_at: r.get(11)?,
+            })
+        })
+        .optional()?
+        .ok_or_else(|| MemoryError::NotFound(format!("pending procedure '{id}'")))
     }
 }
 
