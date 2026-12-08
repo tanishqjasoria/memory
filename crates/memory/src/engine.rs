@@ -1,0 +1,1614 @@
+use crate::embed::{EmbeddingBackend, cosine_similarity, decode_f32_le, encode_f32_le};
+use crate::graph::{
+    extract_wikilinks, freshness_multiplier, normalize_link_key, spread_activation,
+};
+use crate::types::{
+    AttachmentSummary, MemoryError, MemoryRecord, MemoryStats, MemoryType, RecallHit, RecallResult,
+    RememberInput, Visibility,
+};
+use chrono::Utc;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::{HashMap, HashSet};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use uuid::Uuid;
+
+pub struct MemoryEngine {
+    conn: Mutex<Connection>,
+    /// Optional plain-text vault dir for live buffer.md & archive/YYYY-MM-DD.md (file-over-app).
+    vault_dir: Option<PathBuf>,
+}
+
+impl MemoryEngine {
+    pub fn open(db_path: &Path, vault_dir: Option<PathBuf>) -> Result<Self, MemoryError> {
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        if let Some(vd) = &vault_dir {
+            std::fs::create_dir_all(vd.join("archive"))?;
+            std::fs::create_dir_all(vd.join("concepts"))?;
+        }
+        let conn = Connection::open(db_path)?;
+        let engine = Self {
+            conn: Mutex::new(conn),
+            vault_dir,
+        };
+        engine.init_schema()?;
+        Ok(engine)
+    }
+
+    pub fn open_in_memory(vault_dir: Option<PathBuf>) -> Result<Self, MemoryError> {
+        if let Some(vd) = &vault_dir {
+            std::fs::create_dir_all(vd.join("archive"))?;
+            std::fs::create_dir_all(vd.join("concepts"))?;
+        }
+        let conn = Connection::open_in_memory()?;
+        let engine = Self {
+            conn: Mutex::new(conn),
+            vault_dir,
+        };
+        engine.init_schema()?;
+        Ok(engine)
+    }
+
+    fn init_schema(&self) -> Result<(), MemoryError> {
+        let conn = self.conn.lock().expect("memory db lock poisoned");
+        conn.execute_batch(
+            r#"
+            PRAGMA journal_mode = WAL;
+            PRAGMA busy_timeout = 5000;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS memory_nodes (
+                id TEXT PRIMARY KEY,
+                slug TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                memory_type TEXT NOT NULL,
+                visibility INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                links_json TEXT NOT NULL DEFAULT '[]',
+                valid_from TEXT NOT NULL,
+                superseded_by TEXT,
+                reinforced_at TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+                node_id UNINDEXED,
+                title,
+                summary,
+                body,
+                tags,
+                tokenize='porter unicode61'
+            );
+
+            CREATE TABLE IF NOT EXISTS memory_edges (
+                src_id TEXT NOT NULL,
+                dst_id TEXT NOT NULL,
+                weight REAL NOT NULL DEFAULT 1.0,
+                PRIMARY KEY (src_id, dst_id),
+                FOREIGN KEY (src_id) REFERENCES memory_nodes(id) ON DELETE CASCADE,
+                FOREIGN KEY (dst_id) REFERENCES memory_nodes(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS memory_embeddings (
+                node_id TEXT PRIMARY KEY,
+                model TEXT NOT NULL,
+                dims INTEGER NOT NULL,
+                vec_blob BLOB NOT NULL,
+                FOREIGN KEY (node_id) REFERENCES memory_nodes(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS attachment_summaries (
+                id TEXT PRIMARY KEY,
+                file_path TEXT NOT NULL,
+                mime_type TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                extracted_facts_json TEXT NOT NULL DEFAULT '[]',
+                visibility INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_memory_vis_active ON memory_nodes(visibility, superseded_by);
+            CREATE INDEX IF NOT EXISTS idx_memory_slug ON memory_nodes(slug);
+            CREATE INDEX IF NOT EXISTS idx_memory_edges_src ON memory_edges(src_id);
+            CREATE INDEX IF NOT EXISTS idx_memory_edges_dst ON memory_edges(dst_id);
+            "#,
+        )?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Write path: remember, supersede, embeddings, appledore indexing
+    // -----------------------------------------------------------------------
+
+    pub fn remember(
+        &self,
+        input: RememberInput,
+        embedding: Option<(&str, &[f32])>,
+    ) -> Result<MemoryRecord, MemoryError> {
+        self.remember_internal(None, input, embedding, true)
+    }
+
+    /// Visibility-scoped `remember`: refuses to overwrite an existing node whose visibility exceeds
+    /// `max_scope` or any canonical `appledore:` wiki page, and clamps new node visibility to `<= max_scope`.
+    pub fn remember_scoped(
+        &self,
+        max_scope: Visibility,
+        input: RememberInput,
+        embedding: Option<(&str, &[f32])>,
+    ) -> Result<MemoryRecord, MemoryError> {
+        self.remember_internal(Some(max_scope), input, embedding, true)
+    }
+
+    fn remember_internal(
+        &self,
+        max_scope: Option<Visibility>,
+        mut input: RememberInput,
+        embedding: Option<(&str, &[f32])>,
+        rebuild_edges: bool,
+    ) -> Result<MemoryRecord, MemoryError> {
+        if input.title.trim().is_empty() || input.body.trim().is_empty() {
+            return Err(MemoryError::BadRequest(
+                "memory title and body cannot be empty".into(),
+            ));
+        }
+        if let Some(scope) = max_scope
+            && input.visibility > scope
+        {
+            input.visibility = scope;
+        }
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let mut links = extract_wikilinks(&input.body);
+        for l in &input.links {
+            let norm = normalize_link_key(l);
+            if !norm.is_empty() && !links.contains(&norm) {
+                links.push(norm);
+            }
+        }
+        let summary = build_summary(&input.body, 240);
+        let slug = input
+            .slug
+            .as_deref()
+            .map(normalize_link_key)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                let base = normalize_link_key(&input.title);
+                let short = &Uuid::new_v4().to_string()[..8];
+                format!("live/{base}-{short}")
+            });
+
+        let rec = self.upsert_node_internal(
+            slug,
+            input.title,
+            input.body,
+            summary,
+            input.memory_type,
+            input.visibility,
+            input.source,
+            input.tags,
+            links,
+            &now_str,
+            embedding,
+            max_scope,
+        )?;
+
+        self.append_plain_text_log(&rec, now)?;
+        if rebuild_edges {
+            self.rebuild_edges()?;
+        }
+        Ok(rec)
+    }
+
+    /// Bi-temporal update: marks `old_id_or_slug` as superseded (preserving provenance)
+    /// and writes the updated version as a new active memory node.
+    pub fn supersede(
+        &self,
+        old_id_or_slug: &str,
+        replacement: RememberInput,
+        embedding: Option<(&str, &[f32])>,
+    ) -> Result<(String, MemoryRecord), MemoryError> {
+        self.supersede_internal(old_id_or_slug, None, replacement, embedding)
+    }
+
+    /// Bi-temporal update with visibility scope guard: refuses to supersede a node whose
+    /// visibility exceeds `max_scope` (returns identical `NotFound` to avoid existence oracles).
+    pub fn supersede_scoped(
+        &self,
+        old_id_or_slug: &str,
+        max_scope: Visibility,
+        replacement: RememberInput,
+        embedding: Option<(&str, &[f32])>,
+    ) -> Result<(String, MemoryRecord), MemoryError> {
+        self.supersede_internal(old_id_or_slug, Some(max_scope), replacement, embedding)
+    }
+
+    fn supersede_internal(
+        &self,
+        old_id_or_slug: &str,
+        max_scope: Option<Visibility>,
+        replacement: RememberInput,
+        embedding: Option<(&str, &[f32])>,
+    ) -> Result<(String, MemoryRecord), MemoryError> {
+        let (old_id, old_slug): (String, String) = {
+            let conn = self.conn.lock().expect("memory db lock poisoned");
+            match max_scope {
+                Some(scope) => conn
+                    .query_row(
+                        "SELECT id, slug FROM memory_nodes WHERE (id = ?1 OR slug = ?1) AND superseded_by IS NULL AND visibility <= ?2",
+                        params![old_id_or_slug, scope as i64],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?,
+                None => conn
+                    .query_row(
+                        "SELECT id, slug FROM memory_nodes WHERE (id = ?1 OR slug = ?1) AND superseded_by IS NULL",
+                        params![old_id_or_slug],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?,
+            }
+            .ok_or_else(|| {
+                MemoryError::NotFound(format!("active memory '{old_id_or_slug}'"))
+            })?
+        };
+        // Reusing the old slug would upsert the same row and then mark it superseded by itself,
+        // removing the memory entirely.
+        if replacement.slug.as_deref().map(normalize_link_key) == Some(old_slug.clone()) {
+            return Err(MemoryError::BadRequest(format!(
+                "replacement for '{old_slug}' must use a new slug (omit slug to auto-generate one)"
+            )));
+        }
+
+        // Skip intermediate edge rebuild so rebuild_edges runs once after old_id is superseded.
+        let new_rec = self.remember_internal(max_scope, replacement, embedding, false)?;
+        {
+            let conn = self.conn.lock().expect("memory db lock poisoned");
+            conn.execute(
+                "UPDATE memory_nodes SET superseded_by = ?2 WHERE id = ?1",
+                params![old_id, new_rec.id],
+            )?;
+            conn.execute("DELETE FROM memory_fts WHERE node_id = ?1", params![old_id])?;
+        }
+        self.rebuild_edges()?;
+        Ok((old_id, new_rec))
+    }
+
+    /// Store or replace the dense vector embedding for an existing memory node.
+    pub fn upsert_embedding(
+        &self,
+        node_id: &str,
+        model: &str,
+        vec: &[f32],
+    ) -> Result<(), MemoryError> {
+        let blob = encode_f32_le(vec);
+        let conn = self.conn.lock().expect("memory db lock poisoned");
+        conn.execute(
+            "INSERT OR REPLACE INTO memory_embeddings (node_id, model, dims, vec_blob) VALUES (?1, ?2, ?3, ?4)",
+            params![node_id, model, vec.len() as i64, blob],
+        )?;
+        Ok(())
+    }
+
+    /// Return `(node_id, text_to_embed)` for active nodes missing an embedding for `model`.
+    pub fn nodes_missing_embeddings(
+        &self,
+        model: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>, MemoryError> {
+        let conn = self.conn.lock().expect("memory db lock poisoned");
+        let mut stmt = conn.prepare(
+            r#"SELECT n.id, n.title, n.body
+               FROM memory_nodes n
+               LEFT JOIN memory_embeddings e ON e.node_id = n.id AND e.model = ?1
+               WHERE n.superseded_by IS NULL AND e.node_id IS NULL
+               LIMIT ?2"#,
+        )?;
+        let rows = stmt.query_map(params![model, limit as i64], |r| {
+            let id: String = r.get(0)?;
+            let title: String = r.get(1)?;
+            let body: String = r.get(2)?;
+            let excerpt: String = body.chars().take(1800).collect();
+            Ok((id, format!("{title}\n\n{excerpt}")))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Embed every active node missing a vector for `backend`'s model, `batch_size` at a time.
+    ///
+    /// Stops at the first embedding failure and returns it (with the node id), so a broken
+    /// provider is reported instead of leaving nodes silently unembedded.
+    pub async fn backfill_embeddings(
+        &self,
+        backend: &EmbeddingBackend,
+        batch_size: usize,
+    ) -> Result<usize, MemoryError> {
+        if !backend.is_enabled() {
+            return Ok(0);
+        }
+        let model = backend.model_name();
+        let mut embedded = 0usize;
+        loop {
+            let missing = self.nodes_missing_embeddings(model, batch_size.max(1))?;
+            if missing.is_empty() {
+                return Ok(embedded);
+            }
+            for (node_id, text) in missing {
+                let vec = backend
+                    .embed(&text)
+                    .await
+                    .map_err(|e| {
+                        MemoryError::Embedder(format!(
+                            "backfill stopped at node {node_id} after {embedded} embedded: {e}"
+                        ))
+                    })?
+                    .ok_or_else(|| {
+                        MemoryError::Embedder(format!("node {node_id} has no embeddable text"))
+                    })?;
+                self.upsert_embedding(&node_id, model, &vec)?;
+                embedded += 1;
+            }
+        }
+    }
+
+    /// Read the rolling plain-text `recent_context.md` auto-profile from `vault_dir` (PrivateOnly).
+    pub fn read_recent_context(&self) -> Option<String> {
+        let vd = self.vault_dir.as_ref()?;
+        let path = vd.join("recent_context.md");
+        let raw = std::fs::read_to_string(path).ok()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
+    /// Append a concise 1-line note to `vault_dir/recent_context.md`, keeping the latest `max_entries`.
+    pub fn append_recent_context(&self, note: &str, max_entries: usize) -> Result<(), MemoryError> {
+        let Some(vd) = &self.vault_dir else {
+            return Ok(());
+        };
+        let clean = note.trim().replace('\n', " ");
+        if clean.is_empty() {
+            return Ok(());
+        }
+        let path = vd.join("recent_context.md");
+        let mut lines: Vec<String> = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("- "))
+            .map(String::from)
+            .collect();
+        let ts = Utc::now().format("%Y-%m-%d");
+        let bullet = format!("- [{ts}] {clean}");
+        if lines.last().map(String::as_str) != Some(bullet.as_str()) {
+            lines.push(bullet);
+        }
+        let cap = max_entries.clamp(3, 50);
+        if lines.len() > cap {
+            lines = lines.split_off(lines.len() - cap);
+        }
+        let content = format!(
+            "# Rolling Recent Context (Auto-Maintained)\n\n{}\n",
+            lines.join("\n")
+        );
+        std::fs::write(path, content)?;
+        Ok(())
+    }
+
+    /// Index an entire `appledore/wiki/` directory cleanly (idempotent upsert + edge rebuild).
+    /// `resolve_vis` maps `(top_level_dir, explicit_frontmatter_visibility)` -> `Visibility`.
+    pub fn index_appledore_wiki<F>(
+        &self,
+        appledore_root: &Path,
+        resolve_vis: F,
+    ) -> Result<usize, MemoryError>
+    where
+        F: Fn(Option<&str>, Option<&str>) -> Visibility,
+    {
+        let wiki_root = appledore_root.join("wiki");
+        if !wiki_root.exists() {
+            return Ok(0);
+        }
+
+        let mut files = Vec::new();
+        collect_md_files(&wiki_root, &mut files);
+        let now_str = Utc::now().to_rfc3339();
+        let mut count = 0usize;
+        let mut present_slugs: HashSet<String> = HashSet::new();
+
+        for path in files {
+            let Ok(rel) = path.strip_prefix(&wiki_root) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().to_string();
+            let slug = normalize_link_key(&rel_str);
+            // Count the page as present even if this read fails, so a transient I/O error
+            // never prunes it.
+            present_slugs.insert(slug.clone());
+            let top_dir = rel.components().next().and_then(|c| c.as_os_str().to_str());
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let (fm, body) = parse_frontmatter(&raw);
+            let title = fm.title.unwrap_or_else(|| {
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("untitled")
+                    .to_string()
+            });
+            let visibility = resolve_vis(top_dir, fm.visibility.as_deref());
+            let memory_type = fm
+                .memory_type
+                .as_deref()
+                .and_then(MemoryType::from_str_loose)
+                .unwrap_or_else(|| MemoryType::from_wiki_dir(top_dir.unwrap_or("")));
+
+            let mut links = extract_wikilinks(body);
+            for r in &fm.related {
+                for l in extract_wikilinks(r) {
+                    if !links.contains(&l) {
+                        links.push(l);
+                    }
+                }
+            }
+
+            let summary = build_summary(body, 260);
+            let source = format!("appledore:{rel_str}");
+
+            self.upsert_node_internal(
+                slug,
+                title,
+                body.to_string(),
+                summary,
+                memory_type,
+                visibility,
+                source,
+                fm.tags,
+                links,
+                &now_str,
+                None,
+                None,
+            )?;
+            count += 1;
+        }
+
+        self.prune_deleted_wiki_pages(&present_slugs)?;
+        self.rebuild_edges()?;
+        Ok(count)
+    }
+
+    /// Delete indexed wiki nodes whose file no longer exists. Embeddings and edges cascade;
+    /// FTS rows are removed explicitly because the FTS5 table has no foreign keys.
+    fn prune_deleted_wiki_pages(
+        &self,
+        present_slugs: &HashSet<String>,
+    ) -> Result<usize, MemoryError> {
+        let conn = self.conn.lock().expect("memory db lock poisoned");
+        let stale: Vec<String> = {
+            let mut stmt =
+                conn.prepare("SELECT id, slug FROM memory_nodes WHERE source LIKE 'appledore:%'")?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let mut stale = Vec::new();
+            for row in rows {
+                let (id, slug) = row?;
+                if !present_slugs.contains(&slug) {
+                    stale.push(id);
+                }
+            }
+            stale
+        };
+        for id in &stale {
+            conn.execute("DELETE FROM memory_fts WHERE node_id = ?1", params![id])?;
+            conn.execute("DELETE FROM memory_nodes WHERE id = ?1", params![id])?;
+        }
+        Ok(stale.len())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_node_internal(
+        &self,
+        slug: String,
+        title: String,
+        body: String,
+        summary: String,
+        memory_type: MemoryType,
+        visibility: Visibility,
+        source: String,
+        tags: Vec<String>,
+        links: Vec<String>,
+        now_str: &str,
+        embedding: Option<(&str, &[f32])>,
+        enforce_max_scope: Option<Visibility>,
+    ) -> Result<MemoryRecord, MemoryError> {
+        let tags_json = serde_json::to_string(&tags)?;
+        let links_json = serde_json::to_string(&links)?;
+        let tags_text = tags.join(" ");
+        let conn = self.conn.lock().expect("memory db lock poisoned");
+
+        let existing: Option<(String, String, String, String, i64, String)> = conn
+            .query_row(
+                "SELECT id, created_at, title, body, visibility, source FROM memory_nodes WHERE slug = ?1",
+                params![slug],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let (id, created_at) = match existing {
+            Some((eid, c, old_title, old_body, old_vis, old_source)) => {
+                if let Some(max_scope) = enforce_max_scope
+                    && (old_vis > max_scope as i64 || old_source.starts_with("appledore:"))
+                {
+                    return Err(MemoryError::BadRequest(format!(
+                        "cannot overwrite protected or higher-visibility slug '{slug}'; omit slug to create a new memory"
+                    )));
+                }
+                // The stored vector was computed from the old text; drop it so backfill
+                // re-embeds the new content instead of matching against stale meaning.
+                if old_title != title || old_body != body {
+                    conn.execute(
+                        "DELETE FROM memory_embeddings WHERE node_id = ?1",
+                        params![eid],
+                    )?;
+                }
+                conn.execute(
+                    r#"UPDATE memory_nodes
+                       SET title = ?2, body = ?3, summary = ?4, memory_type = ?5, visibility = ?6,
+                           source = ?7, tags_json = ?8, links_json = ?9, reinforced_at = ?10, superseded_by = NULL
+                       WHERE id = ?1"#,
+                    params![
+                        eid,
+                        title,
+                        body,
+                        summary,
+                        memory_type.as_str(),
+                        visibility as i64,
+                        source,
+                        tags_json,
+                        links_json,
+                        now_str
+                    ],
+                )?;
+                conn.execute("DELETE FROM memory_fts WHERE node_id = ?1", params![eid])?;
+                (eid, c)
+            }
+            None => {
+                let nid = Uuid::new_v4().to_string();
+                conn.execute(
+                    r#"INSERT INTO memory_nodes (
+                        id, slug, title, body, summary, memory_type, visibility, source,
+                        tags_json, links_json, valid_from, superseded_by, reinforced_at, created_at
+                       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?11, ?11)"#,
+                    params![
+                        nid,
+                        slug,
+                        title,
+                        body,
+                        summary,
+                        memory_type.as_str(),
+                        visibility as i64,
+                        source,
+                        tags_json,
+                        links_json,
+                        now_str
+                    ],
+                )?;
+                (nid, now_str.to_string())
+            }
+        };
+
+        conn.execute(
+            "INSERT INTO memory_fts (node_id, title, summary, body, tags) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, title, summary, body, tags_text],
+        )?;
+
+        if let Some((model, vec)) = embedding {
+            let blob = encode_f32_le(vec);
+            conn.execute(
+                "INSERT OR REPLACE INTO memory_embeddings (node_id, model, dims, vec_blob) VALUES (?1, ?2, ?3, ?4)",
+                params![id, model, vec.len() as i64, blob],
+            )?;
+        }
+
+        Ok(MemoryRecord {
+            id,
+            slug,
+            title,
+            body,
+            summary,
+            memory_type,
+            visibility,
+            source,
+            tags,
+            links,
+            valid_from: now_str.to_string(),
+            superseded_by: None,
+            reinforced_at: now_str.to_string(),
+            created_at,
+        })
+    }
+
+    fn append_plain_text_log(
+        &self,
+        rec: &MemoryRecord,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<(), MemoryError> {
+        let Some(vd) = &self.vault_dir else {
+            return Ok(());
+        };
+        let ts = now.format("%Y-%m-%d %H:%M UTC");
+        let entry = format!(
+            "- [{ts}] ({mtype}, {vis}) **{title}**: {summary}\n",
+            mtype = rec.memory_type.as_str(),
+            vis = rec.visibility.as_str(),
+            title = rec.title,
+            summary = rec.summary,
+        );
+        for target in [
+            vd.join("buffer.md"),
+            vd.join("archive")
+                .join(format!("{}.md", now.format("%Y-%m-%d"))),
+        ] {
+            let mut f = OpenOptions::new().create(true).append(true).open(target)?;
+            f.write_all(entry.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// Resolve `[[wikilinks]]` into `memory_edges` matching by normalized title, filename stem, or full slug.
+    pub fn rebuild_edges(&self) -> Result<usize, MemoryError> {
+        let conn = self.conn.lock().expect("memory db lock poisoned");
+        let mut lookup: HashMap<String, String> = HashMap::new();
+        let mut node_links: Vec<(String, Vec<String>)> = Vec::new();
+
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id, slug, title, links_json FROM memory_nodes WHERE superseded_by IS NULL",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let id: String = r.get(0)?;
+                let slug: String = r.get(1)?;
+                let title: String = r.get(2)?;
+                let links_str: String = r.get(3)?;
+                let links: Vec<String> = serde_json::from_str(&links_str).unwrap_or_default();
+                Ok((id, slug, title, links))
+            })?;
+
+            for row in rows {
+                let (id, slug, title, links) = row?;
+                lookup.insert(slug.clone(), id.clone());
+                if let Some(stem) = slug.rsplit('/').next() {
+                    lookup.insert(stem.to_string(), id.clone());
+                }
+                lookup.insert(normalize_link_key(&title), id.clone());
+                node_links.push((id, links));
+            }
+        }
+
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let rebuild_res: Result<usize, MemoryError> = (|| {
+            conn.execute("DELETE FROM memory_edges", [])?;
+            let mut count = 0usize;
+            let mut inserted: HashSet<(String, String)> = HashSet::new();
+            let mut ins_stmt = conn.prepare(
+                "INSERT OR IGNORE INTO memory_edges (src_id, dst_id, weight) VALUES (?1, ?2, 1.0)",
+            )?;
+            for (src_id, links) in node_links {
+                for target in links {
+                    if let Some(dst_id) = lookup.get(&target)
+                        && dst_id != &src_id
+                        && inserted.insert((src_id.clone(), dst_id.clone()))
+                    {
+                        ins_stmt.execute(params![src_id, dst_id])?;
+                        count += 1;
+                    }
+                }
+            }
+            Ok(count)
+        })();
+        match rebuild_res {
+            Ok(c) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(c)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Read path: visibility-first hybrid recall + 2-hop spreading activation
+    // -----------------------------------------------------------------------
+
+    pub fn recall(
+        &self,
+        query: &str,
+        channel_scope: Visibility,
+        limit: usize,
+        include_body: bool,
+        query_embedding: Option<(&str, &[f32])>,
+    ) -> Result<RecallResult, MemoryError> {
+        let fts_query = build_fts_query(query);
+        if fts_query.is_empty() {
+            return Err(MemoryError::BadRequest(
+                "recall query must contain at least one alphanumeric term".into(),
+            ));
+        }
+
+        let conn = self.conn.lock().expect("memory db lock poisoned");
+        let now = Utc::now();
+        let max_vis = channel_scope as i64;
+
+        // 1. Count how many matching active nodes are filtered out by visibility ACL
+        let filtered_out_count: usize = conn.query_row(
+            r#"SELECT COUNT(*)
+               FROM memory_fts f
+               JOIN memory_nodes n ON n.id = f.node_id
+               WHERE memory_fts MATCH ?1
+                 AND n.superseded_by IS NULL
+                 AND n.visibility > ?2"#,
+            params![fts_query, max_vis],
+            |r| r.get::<_, i64>(0),
+        )? as usize;
+
+        // 2. Pull BM25 hits strictly within `n.visibility <= channel_scope`
+        let mut direct_scores: HashMap<String, f64> = HashMap::new();
+        {
+            let mut stmt = conn.prepare(
+                r#"SELECT n.id, n.memory_type, n.reinforced_at, bm25(memory_fts, 0.0, 4.0, 2.0, 1.0, 2.5) AS rank
+                   FROM memory_fts f
+                   JOIN memory_nodes n ON n.id = f.node_id
+                   WHERE memory_fts MATCH ?1
+                     AND n.superseded_by IS NULL
+                     AND n.visibility <= ?2
+                   ORDER BY rank ASC
+                   LIMIT 30"#,
+            )?;
+            let rows = stmt.query_map(params![fts_query, max_vis], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, f64>(3)?,
+                ))
+            })?;
+            for r in rows {
+                let (id, mtype_s, reinforced_at, bm25_rank) = r?;
+                let mtype = MemoryType::from_str_loose(&mtype_s).unwrap_or(MemoryType::Semantic);
+                // SQLite bm25() returns negative scores (more negative = better match)
+                let base = (-bm25_rank).max(0.05);
+                let fresh = freshness_multiplier(&reinforced_at, mtype.max_age_days(), now);
+                direct_scores.insert(id, base * fresh);
+            }
+        }
+
+        // 3. Optional dense embedding hybrid merge (only over visibility-allowed active nodes)
+        let mut used_embeddings = false;
+        // Only compare against vectors from the query's model: vectors from different models
+        // live in unrelated spaces even when their dimensions happen to match.
+        if let Some((model, qvec)) = query_embedding {
+            let mut stmt = conn.prepare(
+                r#"SELECT e.node_id, e.vec_blob, n.memory_type, n.reinforced_at
+                   FROM memory_embeddings e
+                   JOIN memory_nodes n ON n.id = e.node_id
+                   WHERE n.superseded_by IS NULL AND n.visibility <= ?1 AND e.model = ?2"#,
+            )?;
+            let rows = stmt.query_map(params![max_vis, model], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?;
+            for r in rows {
+                let (id, blob, mtype_s, reinforced_at) = r?;
+                used_embeddings = true;
+                let vec = decode_f32_le(&blob);
+                let sim = cosine_similarity(qvec, &vec);
+                if sim > 0.25 {
+                    let mtype =
+                        MemoryType::from_str_loose(&mtype_s).unwrap_or(MemoryType::Semantic);
+                    let fresh = freshness_multiplier(&reinforced_at, mtype.max_age_days(), now);
+                    *direct_scores.entry(id).or_insert(0.0) += sim * 8.0 * fresh;
+                }
+            }
+        }
+
+        // 4. Load visibility-safe undirected adjacency graph for 2-hop spreading activation
+        let mut adjacency: HashMap<String, Vec<String>> = HashMap::new();
+        if !direct_scores.is_empty() {
+            let mut stmt = conn.prepare(
+                r#"SELECT e.src_id, e.dst_id
+                   FROM memory_edges e
+                   JOIN memory_nodes s ON s.id = e.src_id
+                   JOIN memory_nodes d ON d.id = e.dst_id
+                   WHERE s.superseded_by IS NULL AND d.superseded_by IS NULL
+                     AND s.visibility <= ?1 AND d.visibility <= ?1"#,
+            )?;
+            let rows = stmt.query_map(params![max_vis], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for r in rows {
+                let (src, dst) = r?;
+                adjacency.entry(src.clone()).or_default().push(dst.clone());
+                adjacency.entry(dst).or_default().push(src);
+            }
+        }
+
+        let spread = spread_activation(&direct_scores, &adjacency, 0.35, 0.25);
+
+        let mut ranked: Vec<(String, f64, u8)> = spread
+            .into_iter()
+            .map(|(id, (sc, hop))| (id, sc, hop))
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        ranked.truncate(limit.clamp(1, 25));
+
+        let mut hits = Vec::new();
+        let now_str = now.to_rfc3339();
+        for (id, score, via_hop) in ranked {
+            let row: Option<(String, String, String, String, String, i64, String)> = conn
+                .query_row(
+                    r#"SELECT slug, title, summary, body, memory_type, visibility, source
+                       FROM memory_nodes WHERE id = ?1 AND visibility <= ?2"#,
+                    params![id, max_vis],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                        ))
+                    },
+                )
+                .optional()?;
+
+            if let Some((slug, title, summary, body, mtype_s, vis_i, source)) = row {
+                if via_hop == 0 {
+                    let _ = conn.execute(
+                        "UPDATE memory_nodes SET reinforced_at = ?2 WHERE id = ?1",
+                        params![id, now_str],
+                    );
+                }
+                let vis = match vis_i {
+                    0 => Visibility::PublicSafe,
+                    1 => Visibility::WorkSafe,
+                    _ => Visibility::PrivateOnly,
+                };
+                hits.push(RecallHit {
+                    id,
+                    slug,
+                    title,
+                    memory_type: MemoryType::from_str_loose(&mtype_s)
+                        .unwrap_or(MemoryType::Semantic),
+                    visibility: vis,
+                    source,
+                    score: (score * 1000.0).round() / 1000.0,
+                    via_hop,
+                    snippet: summary,
+                    body: if include_body { Some(body) } else { None },
+                });
+            }
+        }
+
+        Ok(RecallResult {
+            query: query.into(),
+            channel_scope,
+            filtered_out_count,
+            used_embeddings,
+            hits,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // ADR-003: Structured Attachment Summary Store
+    // -----------------------------------------------------------------------
+
+    pub fn save_attachment_summary(
+        &self,
+        file_path: String,
+        mime_type: String,
+        summary: String,
+        extracted_facts: Vec<String>,
+        visibility: Visibility,
+    ) -> Result<AttachmentSummary, MemoryError> {
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        let facts_json = serde_json::to_string(&extracted_facts)?;
+        let conn = self.conn.lock().expect("memory db lock poisoned");
+        conn.execute(
+            r#"INSERT INTO attachment_summaries (id, file_path, mime_type, summary, extracted_facts_json, visibility, created_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"#,
+            params![
+                id,
+                file_path,
+                mime_type,
+                summary,
+                facts_json,
+                visibility as i64,
+                now
+            ],
+        )?;
+        Ok(AttachmentSummary {
+            id,
+            file_path,
+            mime_type,
+            summary,
+            extracted_facts,
+            visibility,
+            created_at: now,
+        })
+    }
+
+    pub fn get_attachment_summary(
+        &self,
+        id_or_path: &str,
+        channel_scope: Visibility,
+    ) -> Result<AttachmentSummary, MemoryError> {
+        let conn = self.conn.lock().expect("memory db lock poisoned");
+        let rec: Option<AttachmentSummary> = conn
+            .query_row(
+                r#"SELECT id, file_path, mime_type, summary, extracted_facts_json, visibility, created_at
+                   FROM attachment_summaries
+                   WHERE (id = ?1 OR file_path = ?1) AND visibility <= ?2
+                   ORDER BY created_at DESC LIMIT 1"#,
+                params![id_or_path, channel_scope as i64],
+                |r| {
+                    let f_str: String = r.get(4)?;
+                    let vis_i: i64 = r.get(5)?;
+                    let vis = match vis_i {
+                        0 => Visibility::PublicSafe,
+                        1 => Visibility::WorkSafe,
+                        _ => Visibility::PrivateOnly,
+                    };
+                    Ok(AttachmentSummary {
+                        id: r.get(0)?,
+                        file_path: r.get(1)?,
+                        mime_type: r.get(2)?,
+                        summary: r.get(3)?,
+                        extracted_facts: serde_json::from_str(&f_str).unwrap_or_default(),
+                        visibility: vis,
+                        created_at: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        rec.ok_or_else(|| MemoryError::NotFound(format!("attachment summary '{id_or_path}'")))
+    }
+
+    pub fn stats(&self) -> Result<MemoryStats, MemoryError> {
+        let conn = self.conn.lock().expect("memory db lock poisoned");
+        let total_active: usize = conn.query_row(
+            "SELECT COUNT(*) FROM memory_nodes WHERE superseded_by IS NULL",
+            [],
+            |r| r.get::<_, i64>(0),
+        )? as usize;
+        let total_superseded: usize = conn.query_row(
+            "SELECT COUNT(*) FROM memory_nodes WHERE superseded_by IS NOT NULL",
+            [],
+            |r| r.get::<_, i64>(0),
+        )? as usize;
+        let total_edges: usize = conn.query_row("SELECT COUNT(*) FROM memory_edges", [], |r| {
+            r.get::<_, i64>(0)
+        })? as usize;
+        let total_embeddings: usize =
+            conn.query_row("SELECT COUNT(*) FROM memory_embeddings", [], |r| {
+                r.get::<_, i64>(0)
+            })? as usize;
+        let total_attachments: usize =
+            conn.query_row("SELECT COUNT(*) FROM attachment_summaries", [], |r| {
+                r.get::<_, i64>(0)
+            })? as usize;
+
+        let mut by_type = HashMap::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT memory_type, COUNT(*) FROM memory_nodes WHERE superseded_by IS NULL GROUP BY memory_type",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            for r in rows {
+                let (k, c) = r?;
+                by_type.insert(k, c as usize);
+            }
+        }
+
+        let mut by_visibility = HashMap::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT visibility, COUNT(*) FROM memory_nodes WHERE superseded_by IS NULL GROUP BY visibility",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+            for r in rows {
+                let (v, c) = r?;
+                let label = match v {
+                    0 => "public_safe",
+                    1 => "work_safe",
+                    _ => "private_only",
+                };
+                by_visibility.insert(label.to_string(), c as usize);
+            }
+        }
+
+        Ok(MemoryStats {
+            total_active,
+            total_superseded,
+            total_edges,
+            total_embeddings,
+            total_attachments,
+            by_type,
+            by_visibility,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers: FTS query sanitizer, frontmatter parser, wiki walker
+// ---------------------------------------------------------------------------
+
+fn build_fts_query(raw: &str) -> String {
+    let tokens: Vec<String> = raw
+        .split(|c: char| !c.is_alphanumeric() && c != '-')
+        .map(|t| t.trim().trim_matches('-').to_ascii_lowercase())
+        .filter(|t| t.len() >= 2)
+        .filter(|t| {
+            !matches!(
+                t.as_str(),
+                "the" | "and" | "for" | "with" | "about" | "what" | "from" | "that" | "this"
+            )
+        })
+        .map(|t| format!("\"{}\"", t.replace('"', "")))
+        .collect();
+    tokens.join(" OR ")
+}
+
+fn build_summary(body: &str, max_chars: usize) -> String {
+    let clean: String = body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join(" ");
+    clean.chars().take(max_chars).collect()
+}
+
+#[derive(Default)]
+struct Frontmatter {
+    title: Option<String>,
+    visibility: Option<String>,
+    memory_type: Option<String>,
+    tags: Vec<String>,
+    related: Vec<String>,
+}
+
+fn parse_frontmatter(raw: &str) -> (Frontmatter, &str) {
+    let mut fm = Frontmatter::default();
+    let rest = if let Some(r) = raw.strip_prefix("---\r\n") {
+        r
+    } else if let Some(r) = raw.strip_prefix("---\n") {
+        r
+    } else {
+        return (fm, raw);
+    };
+
+    // Locate closing `---` line handling both LF and CRLF, including EOF without trailing newline.
+    let mut header_end = None;
+    let mut body_start = None;
+    let mut offset = 0usize;
+    for chunk in rest.split_inclusive('\n') {
+        let line = chunk.trim_end_matches(['\r', '\n']);
+        if line == "---" {
+            header_end = Some(offset);
+            body_start = Some(offset + chunk.len());
+            break;
+        }
+        offset += chunk.len();
+    }
+    let (Some(h_end), Some(b_start)) = (header_end, body_start) else {
+        return (fm, raw);
+    };
+    let header = &rest[..h_end];
+    let body = &rest[b_start..];
+
+    let mut list_mode: Option<&str> = None;
+    for line in header.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("- ") {
+            let item = rest.trim().trim_matches('"').trim_matches('\'').to_string();
+            match list_mode {
+                Some("related") => fm.related.push(item),
+                Some("tags") => fm.tags.push(item),
+                _ => {}
+            }
+            continue;
+        }
+        list_mode = None;
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if val.is_empty() {
+            if matches!(key, "related" | "tags") {
+                list_mode = Some(key);
+            }
+            continue;
+        }
+        let unquoted = val.trim_matches('"').trim_matches('\'').to_string();
+        match key {
+            "title" => fm.title = Some(unquoted),
+            "visibility" => fm.visibility = Some(unquoted),
+            "memory_type" | "type" => {
+                if key == "memory_type" || fm.memory_type.is_none() {
+                    fm.memory_type = Some(unquoted);
+                }
+            }
+            "tags" if val.starts_with('[') => {
+                if let Ok(parsed) = serde_json::from_str::<Vec<String>>(val) {
+                    fm.tags = parsed;
+                }
+            }
+            _ => {}
+        }
+    }
+    (fm, body)
+}
+
+fn collect_md_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || name.starts_with('_') {
+            continue;
+        }
+        if path.is_dir() {
+            collect_md_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
+            out.push(path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn hybrid_recall_enforces_visibility_and_spreads_over_wikilinks() {
+        let dir = tempdir().unwrap();
+        let engine = MemoryEngine::open_in_memory(Some(dir.path().to_path_buf())).unwrap();
+
+        // Work-safe node A links to Work-safe node B AND Private node C
+        engine
+            .remember(
+                RememberInput {
+                    title: "EIP-7702 Delegation".into(),
+                    body: "EOA delegation spec referencing [[Account Abstraction]] and [[Private Heart]].".into(),
+                    memory_type: MemoryType::Semantic,
+                    visibility: Visibility::WorkSafe,
+                    source: "appledore:protocols/eip-7702.md".into(),
+                    tags: vec!["ethereum".into()],
+                    links: vec![],
+                    slug: Some("protocols/eip-7702".into()),
+                },
+                None,
+            )
+            .unwrap();
+
+        engine
+            .remember(
+                RememberInput {
+                    title: "Account Abstraction".into(),
+                    body: "ERC-4337 bundlers and paymasters for smart accounts.".into(),
+                    memory_type: MemoryType::Semantic,
+                    visibility: Visibility::WorkSafe,
+                    source: "appledore:protocols/account-abstraction.md".into(),
+                    tags: vec!["ethereum".into()],
+                    links: vec![],
+                    slug: Some("protocols/account-abstraction".into()),
+                },
+                None,
+            )
+            .unwrap();
+
+        engine
+            .remember(
+                RememberInput {
+                    title: "Private Heart".into(),
+                    body: "Personal reflection about delegation stress and relationships.".into(),
+                    memory_type: MemoryType::Emotional,
+                    visibility: Visibility::PrivateOnly,
+                    source: "appledore:relationships/private-heart.md".into(),
+                    tags: vec![],
+                    links: vec![],
+                    slug: Some("relationships/private-heart".into()),
+                },
+                None,
+            )
+            .unwrap();
+
+        // Work query for "delegation": must return EIP-7702 (hop 0) + Account Abstraction (hop 1),
+        // and MUST filter out Private Heart (neither direct nor via 1-hop link!)
+        let work = engine
+            .recall("delegation", Visibility::WorkSafe, 10, false, None)
+            .unwrap();
+        assert_eq!(work.filtered_out_count, 1);
+        let titles: Vec<&str> = work.hits.iter().map(|h| h.title.as_str()).collect();
+        assert!(titles.contains(&"EIP-7702 Delegation"));
+        assert!(titles.contains(&"Account Abstraction"));
+        assert!(!titles.contains(&"Private Heart"));
+        assert_eq!(
+            work.hits
+                .iter()
+                .find(|h| h.title == "Account Abstraction")
+                .unwrap()
+                .via_hop,
+            1
+        );
+
+        // Plain-text buffer.md & archive were written
+        assert!(dir.path().join("buffer.md").exists());
+    }
+
+    #[test]
+    fn bitemporal_supersede_hides_stale_fact_from_recall() {
+        let engine = MemoryEngine::open_in_memory(None).unwrap();
+        let old = engine
+            .remember(
+                RememberInput {
+                    title: "Sprint Demo Schedule".into(),
+                    body: "Sprint demo is on Tuesday at 3 PM in Room B.".into(),
+                    memory_type: MemoryType::Episodic,
+                    visibility: Visibility::WorkSafe,
+                    source: "live:telegram".into(),
+                    tags: vec!["work".into()],
+                    links: vec![],
+                    slug: Some("live/sprint-demo-v1".into()),
+                },
+                None,
+            )
+            .unwrap();
+
+        let _ = engine
+            .supersede(
+                &old.id,
+                RememberInput {
+                    title: "Sprint Demo Schedule".into(),
+                    body: "Sprint demo moved to Thursday at 11 AM in Room C.".into(),
+                    memory_type: MemoryType::Episodic,
+                    visibility: Visibility::WorkSafe,
+                    source: "live:telegram".into(),
+                    tags: vec!["work".into()],
+                    links: vec![],
+                    slug: Some("live/sprint-demo-v2".into()),
+                },
+                None,
+            )
+            .unwrap();
+
+        let res = engine
+            .recall("sprint demo", Visibility::WorkSafe, 5, true, None)
+            .unwrap();
+        assert_eq!(res.hits.len(), 1);
+        assert!(res.hits[0].body.as_deref().unwrap().contains("Thursday"));
+        assert_eq!(engine.stats().unwrap().total_superseded, 1);
+    }
+
+    #[test]
+    fn attachment_summary_respects_visibility_scope() {
+        let engine = MemoryEngine::open_in_memory(None).unwrap();
+        let att = engine
+            .save_attachment_summary(
+                "/tmp/itinerary.png".into(),
+                "image/png".into(),
+                "SFO->NRT->SIN separate tickets".into(),
+                vec!["Booking TEST9988".into()],
+                Visibility::PrivateOnly,
+            )
+            .unwrap();
+
+        assert!(
+            engine
+                .get_attachment_summary(&att.id, Visibility::WorkSafe)
+                .is_err()
+        );
+        let got = engine
+            .get_attachment_summary(&att.id, Visibility::PrivateOnly)
+            .unwrap();
+        assert_eq!(got.extracted_facts, vec!["Booking TEST9988"]);
+    }
+
+    #[test]
+    fn supersede_scoped_blocks_cross_visibility_overwrite_and_recent_context_rolls() {
+        let dir = tempdir().unwrap();
+        let engine = MemoryEngine::open_in_memory(Some(dir.path().to_path_buf())).unwrap();
+        let priv_node = engine
+            .remember(
+                RememberInput {
+                    title: "Private Travel".into(),
+                    body: "Flying to Kyoto on April 14".into(),
+                    memory_type: MemoryType::Episodic,
+                    visibility: Visibility::PrivateOnly,
+                    source: "live:ios_app".into(),
+                    tags: vec![],
+                    links: vec![],
+                    slug: Some("live/private-travel".into()),
+                },
+                None,
+            )
+            .unwrap();
+
+        // WorkSafe channel must NOT supersede a PrivateOnly node
+        assert!(
+            engine
+                .supersede_scoped(
+                    &priv_node.slug,
+                    Visibility::WorkSafe,
+                    RememberInput {
+                        title: "Hijacked".into(),
+                        body: "Overwritten".into(),
+                        memory_type: MemoryType::Episodic,
+                        visibility: Visibility::WorkSafe,
+                        source: "live:work_discord".into(),
+                        tags: vec![],
+                        links: vec![],
+                        slug: None,
+                    },
+                    None,
+                )
+                .is_err()
+        );
+
+        // PrivateOnly channel CAN supersede it
+        let (_old_id, updated) = engine
+            .supersede_scoped(
+                &priv_node.slug,
+                Visibility::PrivateOnly,
+                RememberInput {
+                    title: "Private Travel".into(),
+                    body: "Moved Kyoto trip to May 2".into(),
+                    memory_type: MemoryType::Episodic,
+                    visibility: Visibility::PrivateOnly,
+                    source: "auto_consolidate:ios_app".into(),
+                    tags: vec![],
+                    links: vec![],
+                    slug: None,
+                },
+                None,
+            )
+            .unwrap();
+        assert!(updated.body.contains("May 2"));
+
+        // Rolling recent_context.md caps entries cleanly
+        for i in 1..=5 {
+            engine
+                .append_recent_context(&format!("Focus item {i}"), 3)
+                .unwrap();
+        }
+        let ctx = engine.read_recent_context().unwrap();
+        assert!(!ctx.contains("Focus item 1"));
+        assert!(!ctx.contains("Focus item 2"));
+        assert!(ctx.contains("Focus item 3"));
+        assert!(ctx.contains("Focus item 5"));
+    }
+
+    fn live_input(slug: &str, title: &str, body: &str) -> RememberInput {
+        RememberInput {
+            title: title.into(),
+            body: body.into(),
+            memory_type: MemoryType::Semantic,
+            visibility: Visibility::PrivateOnly,
+            source: "live:test".into(),
+            tags: vec![],
+            links: vec![],
+            slug: Some(slug.into()),
+        }
+    }
+
+    fn write_wiki_page(root: &Path, rel: &str, body: &str) {
+        let path = root.join("wiki").join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+
+    #[test]
+    fn supersede_with_same_slug_is_rejected_and_keeps_memory() {
+        let engine = MemoryEngine::open_in_memory(None).unwrap();
+        engine
+            .remember(live_input("live/oolong", "Tea", "Prefers oolong tea"), None)
+            .unwrap();
+
+        let err = engine
+            .supersede(
+                "live/oolong",
+                live_input("live/oolong", "Tea", "Prefers green tea"),
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(err, MemoryError::BadRequest(_)));
+
+        let res = engine
+            .recall("oolong tea", Visibility::PrivateOnly, 5, true, None)
+            .unwrap();
+        assert_eq!(res.hits.len(), 1);
+        assert!(res.hits[0].body.as_deref().unwrap().contains("oolong"));
+        assert_eq!(engine.stats().unwrap().total_superseded, 0);
+    }
+
+    #[test]
+    fn recall_ignores_vectors_from_a_different_embedding_model() {
+        let engine = MemoryEngine::open_in_memory(None).unwrap();
+        engine
+            .remember(
+                live_input(
+                    "live/burnout",
+                    "Shutdown Loop",
+                    "Exhaustion triggers withdrawal",
+                ),
+                Some(("model-a", &[1.0, 0.0, 0.0])),
+            )
+            .unwrap();
+        let query = [1.0, 0.0, 0.0];
+
+        let same = engine
+            .recall(
+                "burning out",
+                Visibility::PrivateOnly,
+                5,
+                false,
+                Some(("model-a", &query)),
+            )
+            .unwrap();
+        assert_eq!(same.hits.len(), 1);
+
+        let other = engine
+            .recall(
+                "burning out",
+                Visibility::PrivateOnly,
+                5,
+                false,
+                Some(("model-b", &query)),
+            )
+            .unwrap();
+        assert!(other.hits.is_empty());
+        assert!(!other.used_embeddings);
+    }
+
+    #[test]
+    fn reindexing_an_edited_page_drops_its_stale_embedding_only() {
+        let dir = tempdir().unwrap();
+        write_wiki_page(dir.path(), "tools/rust.md", "Rust ownership notes");
+        write_wiki_page(dir.path(), "tools/zig.md", "Zig comptime notes");
+        let engine = MemoryEngine::open_in_memory(None).unwrap();
+        engine
+            .index_appledore_wiki(dir.path(), |_, _| Visibility::WorkSafe)
+            .unwrap();
+        for (id, _) in engine.nodes_missing_embeddings("m", 10).unwrap() {
+            engine.upsert_embedding(&id, "m", &[1.0, 0.0]).unwrap();
+        }
+        assert!(engine.nodes_missing_embeddings("m", 10).unwrap().is_empty());
+
+        write_wiki_page(dir.path(), "tools/rust.md", "Rust borrow checker notes");
+        engine
+            .index_appledore_wiki(dir.path(), |_, _| Visibility::WorkSafe)
+            .unwrap();
+
+        let missing = engine.nodes_missing_embeddings("m", 10).unwrap();
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0].1.contains("borrow checker"));
+    }
+
+    #[test]
+    fn reindex_prunes_deleted_wiki_pages_but_keeps_live_memories() {
+        let dir = tempdir().unwrap();
+        write_wiki_page(dir.path(), "tools/rust.md", "Rust ownership notes");
+        write_wiki_page(dir.path(), "tools/zig.md", "Zig comptime notes");
+        let engine = MemoryEngine::open_in_memory(None).unwrap();
+        engine
+            .index_appledore_wiki(dir.path(), |_, _| Visibility::WorkSafe)
+            .unwrap();
+        engine
+            .remember(
+                live_input("live/zig-pref", "Zig", "Wants to learn Zig notes"),
+                None,
+            )
+            .unwrap();
+
+        std::fs::remove_file(dir.path().join("wiki/tools/zig.md")).unwrap();
+        engine
+            .index_appledore_wiki(dir.path(), |_, _| Visibility::WorkSafe)
+            .unwrap();
+
+        let res = engine
+            .recall("zig notes", Visibility::PrivateOnly, 10, false, None)
+            .unwrap();
+        let slugs: Vec<&str> = res.hits.iter().map(|h| h.slug.as_str()).collect();
+        assert!(!slugs.contains(&"tools/zig"));
+        assert!(slugs.contains(&"live/zig-pref"));
+        assert_eq!(engine.stats().unwrap().total_active, 2);
+    }
+
+    #[test]
+    fn crlf_frontmatter_and_remember_scoped_protect_private_nodes() {
+        let dir = tempdir().unwrap();
+        let proto_dir = dir.path().join("wiki/protocols");
+        std::fs::create_dir_all(&proto_dir).unwrap();
+        // Windows CRLF frontmatter inside a work_safe folder with explicit visibility: private_only
+        std::fs::write(
+            proto_dir.join("crlf-secret.md"),
+            "---\r\ntitle: CRLF Secret\r\nvisibility: private_only\r\n---\r\nTop secret CRLF payload.\r\n",
+        )
+        .unwrap();
+
+        let engine = MemoryEngine::open_in_memory(None).unwrap();
+        engine
+            .index_appledore_wiki(dir.path(), |_, fm| {
+                fm.and_then(Visibility::from_str_loose)
+                    .unwrap_or(Visibility::WorkSafe)
+            })
+            .unwrap();
+
+        let work = engine
+            .recall("CRLF payload", Visibility::WorkSafe, 5, false, None)
+            .unwrap();
+        assert!(work.hits.is_empty());
+        assert_eq!(work.filtered_out_count, 1);
+
+        // WorkSafe remember_scoped cannot overwrite a PrivateOnly or appledore: slug
+        let err = engine.remember_scoped(
+            Visibility::WorkSafe,
+            RememberInput {
+                title: "Overwrite".into(),
+                body: "Bad".into(),
+                memory_type: MemoryType::Semantic,
+                visibility: Visibility::PublicSafe,
+                source: "live:work_discord".into(),
+                tags: vec![],
+                links: vec![],
+                slug: Some("protocols/crlf-secret".into()),
+            },
+            None,
+        );
+        assert!(err.is_err());
+    }
+}

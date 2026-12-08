@@ -1,0 +1,23 @@
+[package]
+name = "melange-memory"
+version = "0.1.0"
+edition = "2024"
+description = "Standalone hybrid memory engine (SQLite FTS5 BM25 + pluggable embeddings + 2-hop wikilink spreading + typed freshness decay + code-enforced visibility ACLs)"
+
+[features]
+default = []
+local-onnx = ["dep:fastembed"]
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+fastembed = { version = "7.8", default-features = false, features = ["onnx", "ort-download-binaries-rustls-tls", "hf-hub-rustls-tls", "fancy-regex"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.39", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
