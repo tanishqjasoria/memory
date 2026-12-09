@@ -8,6 +8,7 @@ pub use embed::LocalOnnxEmbedder;
 pub use embed::{EmbeddingBackend, OpenAiCompatEmbedder};
 pub use engine::MemoryEngine;
 pub use types::{
-    AttachmentSummary, MemoryError, MemoryRecord, MemoryStats, MemoryType, RecallHit, RecallResult,
-    RememberInput, Visibility,
+    AttachmentSummary, DEFAULT_SCOPE, IndexReport, IngestionWatermark, MemoryError, MemoryRecord,
+    MemoryStats, MemoryType, PendingProcedure, QueueProcedureInput, RecallHit, RecallResult,
+    RememberInput, Visibility, normalize_scope,
 };

@@ -17,6 +17,7 @@ fn make_input(
         memory_type: mtype,
         visibility: vis,
         source: format!("synthetic:{slug}"),
+        scope: None,
         tags: vec!["synthetic".into()],
         links: vec![],
         slug: Some(slug.into()),
