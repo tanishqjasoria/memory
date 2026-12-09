@@ -1,0 +1,50 @@
+[server]
+host = "127.0.0.1"
+port = 6789
+db_path = "~/.local/share/memory/memory.db"
+vault_dir = "~/.local/share/memory/vault"
+index_on_startup = true
+# auth_token = "env:MEMORY_AUTH_TOKEN"
+
+[embeddings]
+# "local_onnx" (requires --features local-onnx) | "openai_compat" | "none"
+backend = "local_onnx"
+cache_dir = "~/.local/share/memory/models"
+# api_base = "https://api.venice.ai/api/v1"
+# api_key = "env:VENICE_API_KEY"
+# model = "text-embedding-bge-m3"
+
+[llm]
+# "cli" (claude -p / pi) | "openai_compat" (Venice / OpenAI) | "none"
+backend = "cli"
+command = "claude"
+args = ["-p", "--restricted", "--no-session-persistence", "--disable-slash-commands", "--tools", "", "--output-format", "text"]
+timeout_secs = 120
+# api_base = "https://api.venice.ai/api/v1"
+# api_key = "env:VENICE_API_KEY"
+# model = "claude-sonnet-45"
+
+[[sources]]
+name = "dotfiles-memories"
+path = "~/dotfiles/memories"
+scope = "global"
+visibility = "private_only"
+
+[[transcript_sources]]
+name = "fraud-ops-claude"
+harness = "claude"
+path = "~/.claude/projects/-Users-you-repos-fraud-ops"
+scope = "fraud-ops"
+visibility = "work_safe"
+min_turns = 2
+max_per_run = 5
+
+[policies.default]
+visibility = "private_only"
+read_scopes = []
+write_scope = "global"
+
+[policies.fraud-ops]
+visibility = "work_safe"
+read_scopes = ["global", "fraud-ops", "disputes"]
+write_scope = "fraud-ops"

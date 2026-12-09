@@ -6,6 +6,7 @@ Cargo.lock
 .env
 .env.*
 !.env.example
+memory.toml
 data/
 *.db
 *.db-shm
