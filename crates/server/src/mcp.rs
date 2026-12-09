@@ -188,8 +188,13 @@ async fn tool_recall(
         .get("include_body")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let include_global = args
+        .get("include_global")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
 
-    let effective_scopes = resolve_effective_read_scopes(policy, args.get("scopes"))?;
+    let effective_scopes =
+        resolve_effective_read_scopes(policy, args.get("scopes"), include_global)?;
     let scope_refs: Vec<&str> = effective_scopes.iter().map(String::as_str).collect();
 
     let query_vec = if state.embedder.is_enabled() {
@@ -218,7 +223,31 @@ async fn tool_recall(
             q_embed,
         )
         .map_err(|e| e.to_string())?;
-    serde_json::to_value(res).map_err(|e| e.to_string())
+    if include_body {
+        serde_json::to_value(res).map_err(|e| e.to_string())
+    } else {
+        let compact_hits: Vec<Value> = res
+            .hits
+            .into_iter()
+            .map(|h| {
+                json!({
+                    "slug": h.slug,
+                    "title": h.title,
+                    "scope": h.scope,
+                    "source": h.source,
+                    "score": h.score,
+                    "via_hop": h.via_hop,
+                    "snippet": h.snippet,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "query": res.query,
+            "filtered_out_count": res.filtered_out_count,
+            "used_embeddings": res.used_embeddings,
+            "hits": compact_hits,
+        }))
+    }
 }
 
 async fn tool_remember(
@@ -363,7 +392,7 @@ fn tool_review_list(
         .and_then(Value::as_str)
         .or(Some("pending"));
     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
-    let effective_scopes = resolve_effective_read_scopes(policy, args.get("scopes"))?;
+    let effective_scopes = resolve_effective_read_scopes(policy, args.get("scopes"), false)?;
     let scope_refs: Vec<&str> = effective_scopes.iter().map(String::as_str).collect();
     let items = state
         .engine
@@ -417,6 +446,7 @@ async fn tool_review_decide(
 fn resolve_effective_read_scopes(
     policy: &ResolvedPolicy,
     requested: Option<&Value>,
+    include_global: bool,
 ) -> Result<Vec<String>, String> {
     let Some(val) = requested else {
         return Ok(policy.read_scopes.clone());
@@ -441,6 +471,13 @@ fn resolve_effective_read_scopes(
         }
         if !out.contains(&norm) {
             out.push(norm);
+        }
+    }
+    if include_global {
+        let global = melange_memory::DEFAULT_SCOPE.to_string();
+        let global_allowed = policy.read_scopes.is_empty() || policy.read_scopes.contains(&global);
+        if global_allowed && !out.contains(&global) {
+            out.push(global);
         }
     }
     Ok(out)
@@ -493,6 +530,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "query": { "type": "string" },
                     "scopes": { "type": "array", "items": { "type": "string" } },
+                    "include_global": { "type": "boolean" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 25 },
                     "include_body": { "type": "boolean" }
                 },

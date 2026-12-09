@@ -190,6 +190,27 @@ pub struct IndexReport {
     pub pruned: usize,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DedupReport {
+    pub scopes_scanned: usize,
+    pub active_scanned: usize,
+    pub superseded_duplicates: usize,
+    pub by_scope: std::collections::HashMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContradictionCandidate {
+    pub curated_id: String,
+    pub curated_slug: String,
+    pub curated_title: String,
+    pub curated_body: String,
+    pub transcript_id: String,
+    pub transcript_slug: String,
+    pub transcript_title: String,
+    pub transcript_body: String,
+    pub similarity: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecallResult {
     pub query: String,
