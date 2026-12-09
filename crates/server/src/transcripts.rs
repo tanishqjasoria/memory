@@ -59,7 +59,15 @@ pub fn discover_transcripts(
         return out;
     }
     collect_transcripts(harness, root, include_subagents, &mut out);
-    out.sort();
+    out.sort_by_key(|p| {
+        let mtime = std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        (mtime, p.clone())
+    });
     out
 }
 

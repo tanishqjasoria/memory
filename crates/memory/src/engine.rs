@@ -3,9 +3,9 @@ use crate::graph::{
     extract_wikilinks, freshness_multiplier, normalize_link_key, spread_activation,
 };
 use crate::types::{
-    AttachmentSummary, DEFAULT_SCOPE, IndexReport, IngestionWatermark, MemoryError, MemoryRecord,
-    MemoryStats, MemoryType, PendingProcedure, QueueProcedureInput, RecallHit, RecallResult,
-    RememberInput, Visibility, normalize_scope,
+    AttachmentSummary, ContradictionCandidate, DEFAULT_SCOPE, DedupReport, IndexReport,
+    IngestionWatermark, MemoryError, MemoryRecord, MemoryStats, MemoryType, PendingProcedure,
+    QueueProcedureInput, RecallHit, RecallResult, RememberInput, Visibility, normalize_scope,
 };
 use chrono::Utc;
 use rusqlite::types::Value as SqlValue;
@@ -1033,8 +1033,16 @@ impl MemoryEngine {
 
         let mut direct_scores: HashMap<String, f64> = HashMap::new();
         {
+            struct Bm25Row {
+                id: String,
+                mtype: String,
+                reinforced_at: String,
+                source: String,
+                valid_from: String,
+                rank: f64,
+            }
             let mut sql = String::from(
-                r#"SELECT n.id, n.memory_type, n.reinforced_at, bm25(memory_fts, 0.0, 4.0, 2.0, 1.0, 2.5) AS rank
+                r#"SELECT n.id, n.memory_type, n.reinforced_at, n.source, n.valid_from, bm25(memory_fts, 0.0, 4.0, 2.0, 1.0, 2.5) AS rank
                    FROM memory_fts f
                    JOIN memory_nodes n ON n.id = f.node_id
                    WHERE memory_fts MATCH ?1
@@ -1052,26 +1060,38 @@ impl MemoryEngine {
             sql.push_str(" ORDER BY rank ASC LIMIT 30");
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params_from_iter(bind), |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, f64>(3)?,
-                ))
+                Ok(Bm25Row {
+                    id: r.get(0)?,
+                    mtype: r.get(1)?,
+                    reinforced_at: r.get(2)?,
+                    source: r.get(3)?,
+                    valid_from: r.get(4)?,
+                    rank: r.get(5)?,
+                })
             })?;
             for r in rows {
-                let (id, mtype_s, reinforced_at, bm25_rank) = r?;
-                let mtype = MemoryType::from_str_loose(&mtype_s).unwrap_or(MemoryType::Semantic);
-                let base = (-bm25_rank).max(0.05);
-                let fresh = freshness_multiplier(&reinforced_at, mtype.max_age_days(), now);
-                direct_scores.insert(id, base * fresh);
+                let row = r?;
+                let mtype = MemoryType::from_str_loose(&row.mtype).unwrap_or(MemoryType::Semantic);
+                let base = (-row.rank).max(0.05);
+                let fresh = freshness_multiplier(&row.reinforced_at, mtype.max_age_days(), now);
+                let auth = authority_multiplier(&row.source);
+                let recency = recency_multiplier(&row.valid_from, now);
+                direct_scores.insert(row.id, base * fresh * auth * recency);
             }
         }
 
         let mut used_embeddings = false;
         if let Some((model, qvec)) = query_embedding {
+            struct EmbedCandidate {
+                id: String,
+                sim: f64,
+                mtype: String,
+                reinforced_at: String,
+                source: String,
+                valid_from: String,
+            }
             let mut sql = String::from(
-                r#"SELECT e.node_id, e.vec_blob, n.memory_type, n.reinforced_at
+                r#"SELECT e.node_id, e.vec_blob, n.memory_type, n.reinforced_at, n.source, n.valid_from
                    FROM memory_embeddings e
                    JOIN memory_nodes n ON n.id = e.node_id
                    WHERE n.superseded_by IS NULL AND n.visibility <= ?1 AND e.model = ?2"#,
@@ -1091,19 +1111,40 @@ impl MemoryEngine {
                     r.get::<_, Vec<u8>>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
                 ))
             })?;
+            let mut candidates: Vec<EmbedCandidate> = Vec::new();
             for r in rows {
-                let (id, blob, mtype_s, reinforced_at) = r?;
+                let (id, blob, mtype, reinforced_at, source, valid_from) = r?;
                 used_embeddings = true;
                 let vec = decode_f32_le(&blob);
                 let sim = cosine_similarity(qvec, &vec);
-                if sim > 0.25 {
-                    let mtype =
-                        MemoryType::from_str_loose(&mtype_s).unwrap_or(MemoryType::Semantic);
-                    let fresh = freshness_multiplier(&reinforced_at, mtype.max_age_days(), now);
-                    *direct_scores.entry(id).or_insert(0.0) += sim * 8.0 * fresh;
+                if sim >= 0.55 {
+                    candidates.push(EmbedCandidate {
+                        id,
+                        sim,
+                        mtype,
+                        reinforced_at,
+                        source,
+                        valid_from,
+                    });
                 }
+            }
+            candidates.sort_by(|a, b| {
+                b.sim
+                    .partial_cmp(&a.sim)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            candidates.truncate(20);
+            for cand in candidates {
+                let mtype = MemoryType::from_str_loose(&cand.mtype).unwrap_or(MemoryType::Semantic);
+                let fresh = freshness_multiplier(&cand.reinforced_at, mtype.max_age_days(), now);
+                let auth = authority_multiplier(&cand.source);
+                let recency = recency_multiplier(&cand.valid_from, now);
+                let scaled = ((cand.sim - 0.55) / 0.45).clamp(0.0, 1.0) * 6.0;
+                *direct_scores.entry(cand.id).or_insert(0.0) += scaled * fresh * auth * recency;
             }
         }
 
@@ -1633,6 +1674,32 @@ impl MemoryEngine {
         Ok(proc_item)
     }
 
+    pub fn reject_all_pending_procedures(
+        &self,
+        allowed_scopes: &[&str],
+    ) -> Result<usize, MemoryError> {
+        let now = Utc::now().to_rfc3339();
+        let scopes = normalize_scope_list(allowed_scopes);
+        let conn = self.conn.lock().expect("memory db lock poisoned");
+        let changed = if scopes.is_empty() {
+            conn.execute(
+                "UPDATE pending_procedures SET status = 'rejected', decided_at = ?1 WHERE status = 'pending'",
+                params![now],
+            )?
+        } else {
+            let ph = scope_placeholders(2, scopes.len());
+            let sql = format!(
+                "UPDATE pending_procedures SET status = 'rejected', decided_at = ?1 WHERE status = 'pending' AND scope IN ({ph})"
+            );
+            let mut bind = vec![SqlValue::from(now)];
+            for s in &scopes {
+                bind.push(SqlValue::from(s.clone()));
+            }
+            conn.execute(&sql, params_from_iter(bind))?
+        };
+        Ok(changed)
+    }
+
     fn load_pending_procedure(
         &self,
         id: &str,
@@ -1679,6 +1746,300 @@ impl MemoryEngine {
         .optional()?
         .ok_or_else(|| MemoryError::NotFound(format!("pending procedure '{id}'")))
     }
+
+    pub fn reinforce_node(&self, id: &str) -> Result<(), MemoryError> {
+        let now_str = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().expect("memory db lock poisoned");
+        conn.execute(
+            "UPDATE memory_nodes SET reinforced_at = ?2 WHERE id = ?1",
+            params![id, now_str],
+        )?;
+        Ok(())
+    }
+
+    pub fn find_nearest_active(
+        &self,
+        scope: &str,
+        model: &str,
+        query_vec: &[f32],
+        min_sim: f64,
+    ) -> Result<Option<(String, String, f64)>, MemoryError> {
+        let norm_scope = normalize_scope(scope);
+        let conn = self.conn.lock().expect("memory db lock poisoned");
+        let mut stmt = conn.prepare(
+            r#"SELECT n.id, n.slug, e.vec_blob
+               FROM memory_embeddings e
+               JOIN memory_nodes n ON n.id = e.node_id
+               WHERE n.superseded_by IS NULL AND n.scope = ?1 AND e.model = ?2"#,
+        )?;
+        let rows = stmt.query_map(params![norm_scope, model], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+            ))
+        })?;
+        let mut best: Option<(String, String, f64)> = None;
+        for row in rows {
+            let (id, slug, blob) = row?;
+            let vec = decode_f32_le(&blob);
+            let sim = cosine_similarity(query_vec, &vec);
+            if sim >= min_sim && best.as_ref().is_none_or(|b| sim > b.2) {
+                best = Some((id, slug, sim));
+            }
+        }
+        Ok(best)
+    }
+
+    pub fn dedup_memories(
+        &self,
+        model: &str,
+        min_sim: f64,
+        dry_run: bool,
+    ) -> Result<DedupReport, MemoryError> {
+        struct DedupCandidate {
+            id: String,
+            title_key: String,
+            scope: String,
+            source: String,
+            created_at: String,
+            body_len: usize,
+            vec: Option<Vec<f32>>,
+        }
+
+        let mut by_scope_rows: HashMap<String, Vec<DedupCandidate>> = HashMap::new();
+        {
+            let conn = self.conn.lock().expect("memory db lock poisoned");
+            let mut stmt = conn.prepare(
+                r#"SELECT n.id, n.title, n.scope, n.source, n.created_at, LENGTH(n.body), e.vec_blob
+                   FROM memory_nodes n
+                   LEFT JOIN memory_embeddings e ON e.node_id = n.id AND e.model = ?1
+                   WHERE n.superseded_by IS NULL"#,
+            )?;
+            let rows = stmt.query_map(params![model], |r| {
+                let blob: Option<Vec<u8>> = r.get(6)?;
+                let title: String = r.get(1)?;
+                Ok(DedupCandidate {
+                    id: r.get(0)?,
+                    title_key: normalize_link_key(&title),
+                    scope: r.get(2)?,
+                    source: r.get(3)?,
+                    created_at: r.get(4)?,
+                    body_len: r.get::<_, i64>(5)? as usize,
+                    vec: blob.map(|b| decode_f32_le(&b)),
+                })
+            })?;
+            for row in rows {
+                let cand = row?;
+                by_scope_rows
+                    .entry(cand.scope.clone())
+                    .or_default()
+                    .push(cand);
+            }
+        }
+
+        let mut report = DedupReport {
+            scopes_scanned: by_scope_rows.len(),
+            ..DedupReport::default()
+        };
+        let mut to_supersede: Vec<(String, String)> = Vec::new();
+
+        for (scope, mut candidates) in by_scope_rows {
+            report.active_scanned += candidates.len();
+            candidates.sort_by(|a, b| {
+                let a_curated = !a.source.starts_with("transcript:");
+                let b_curated = !b.source.starts_with("transcript:");
+                b_curated
+                    .cmp(&a_curated)
+                    .then_with(|| b.created_at.cmp(&a.created_at))
+                    .then_with(|| b.body_len.cmp(&a.body_len))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+
+            let mut kept: Vec<DedupCandidate> = Vec::new();
+            let mut scope_dups = 0usize;
+
+            for cand in candidates {
+                if !cand.source.starts_with("transcript:") {
+                    kept.push(cand);
+                    continue;
+                }
+                let mut dup_of: Option<String> = None;
+                for keeper in &kept {
+                    let same_title =
+                        !cand.title_key.is_empty() && cand.title_key == keeper.title_key;
+                    let sim_match = match (&cand.vec, &keeper.vec) {
+                        (Some(cv), Some(kv)) => cosine_similarity(cv, kv) >= min_sim,
+                        _ => false,
+                    };
+                    if same_title || sim_match {
+                        dup_of = Some(keeper.id.clone());
+                        break;
+                    }
+                }
+                if let Some(keeper_id) = dup_of {
+                    to_supersede.push((cand.id, keeper_id));
+                    scope_dups += 1;
+                } else {
+                    kept.push(cand);
+                }
+            }
+
+            if scope_dups > 0 {
+                report.by_scope.insert(scope, scope_dups);
+                report.superseded_duplicates += scope_dups;
+            }
+        }
+
+        if !dry_run && !to_supersede.is_empty() {
+            {
+                let conn = self.conn.lock().expect("memory db lock poisoned");
+                conn.execute_batch("BEGIN IMMEDIATE")?;
+                let res: Result<(), MemoryError> = (|| {
+                    let mut upd =
+                        conn.prepare("UPDATE memory_nodes SET superseded_by = ?2 WHERE id = ?1")?;
+                    let mut del_fts = conn.prepare("DELETE FROM memory_fts WHERE node_id = ?1")?;
+                    for (dup_id, keeper_id) in &to_supersede {
+                        upd.execute(params![dup_id, keeper_id])?;
+                        del_fts.execute(params![dup_id])?;
+                    }
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => conn.execute_batch("COMMIT")?,
+                    Err(e) => {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        return Err(e);
+                    }
+                }
+            }
+            self.rebuild_edges()?;
+        }
+
+        Ok(report)
+    }
+
+    pub fn mark_superseded(
+        &self,
+        old_id: &str,
+        superseded_by_id: &str,
+    ) -> Result<bool, MemoryError> {
+        let conn = self.conn.lock().expect("memory db lock poisoned");
+        let updated = conn.execute(
+            "UPDATE memory_nodes SET superseded_by = ?2 WHERE id = ?1 AND superseded_by IS NULL",
+            params![old_id, superseded_by_id],
+        )?;
+        if updated > 0 {
+            conn.execute("DELETE FROM memory_fts WHERE node_id = ?1", params![old_id])?;
+        }
+        Ok(updated > 0)
+    }
+
+    pub fn find_contradiction_candidates(
+        &self,
+        model: &str,
+        min_sim: f64,
+        max_sim: f64,
+        limit: usize,
+    ) -> Result<Vec<ContradictionCandidate>, MemoryError> {
+        struct EmbeddedNode {
+            id: String,
+            slug: String,
+            title: String,
+            body: String,
+            vec: Vec<f32>,
+        }
+
+        let (curated, transcripts) = {
+            let conn = self.conn.lock().expect("memory db lock poisoned");
+            let mut stmt = conn.prepare(
+                r#"SELECT n.id, n.slug, n.title, n.body, n.source, e.vec_blob
+                   FROM memory_nodes n
+                   JOIN memory_embeddings e ON e.node_id = n.id AND e.model = ?1
+                   WHERE n.superseded_by IS NULL"#,
+            )?;
+            let rows = stmt.query_map(params![model], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Vec<u8>>(5)?,
+                ))
+            })?;
+            let mut curated = Vec::new();
+            let mut transcripts = Vec::new();
+            for row in rows {
+                let (id, slug, title, body, source, blob) = row?;
+                let node = EmbeddedNode {
+                    id,
+                    slug,
+                    title,
+                    body,
+                    vec: decode_f32_le(&blob),
+                };
+                if source.starts_with("transcript:") {
+                    transcripts.push(node);
+                } else {
+                    curated.push(node);
+                }
+            }
+            (curated, transcripts)
+        };
+
+        let mut pairs = Vec::new();
+        for tr in &transcripts {
+            let mut best: Option<(&EmbeddedNode, f64)> = None;
+            for cur in &curated {
+                let sim = cosine_similarity(&tr.vec, &cur.vec);
+                if sim >= min_sim && sim <= max_sim && best.as_ref().is_none_or(|b| sim > b.1) {
+                    best = Some((cur, sim));
+                }
+            }
+            if let Some((cur, sim)) = best {
+                pairs.push(ContradictionCandidate {
+                    curated_id: cur.id.clone(),
+                    curated_slug: cur.slug.clone(),
+                    curated_title: cur.title.clone(),
+                    curated_body: cur.body.chars().take(800).collect(),
+                    transcript_id: tr.id.clone(),
+                    transcript_slug: tr.slug.clone(),
+                    transcript_title: tr.title.clone(),
+                    transcript_body: tr.body.chars().take(800).collect(),
+                    similarity: (sim * 1000.0).round() / 1000.0,
+                });
+            }
+        }
+
+        pairs.sort_by(|a, b| {
+            b.similarity
+                .partial_cmp(&a.similarity)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        pairs.truncate(limit.clamp(1, 500));
+        Ok(pairs)
+    }
+}
+
+fn authority_multiplier(source: &str) -> f64 {
+    if source.starts_with("transcript:") {
+        1.0
+    } else {
+        1.35
+    }
+}
+
+fn recency_multiplier(valid_from: &str, now: chrono::DateTime<Utc>) -> f64 {
+    let Ok(dt) = chrono::DateTime::parse_from_rfc3339(valid_from) else {
+        return 1.0;
+    };
+    let age_days = (now
+        .signed_duration_since(dt.with_timezone(&Utc))
+        .num_seconds() as f64
+        / 86_400.0)
+        .max(0.0);
+    1.0 + 0.15 / (1.0 + age_days / 30.0)
 }
 
 fn normalize_scope_list(scopes: &[&str]) -> Vec<String> {
@@ -2408,5 +2769,63 @@ mod tests {
             .unwrap();
         assert_eq!(docs_hits.hits.len(), 1);
         assert_eq!(docs_hits.hits[0].scope, "cash-be");
+    }
+
+    #[test]
+    fn dedup_and_authority_ranking_prefer_curated_and_collapse_transcript_copies() {
+        let engine = MemoryEngine::open_in_memory(None).unwrap();
+
+        let curated = RememberInput {
+            title: "Prod DB Access".into(),
+            body: "Use proddb IAM reader for production Postgres queries.".into(),
+            memory_type: MemoryType::Semantic,
+            visibility: Visibility::WorkSafe,
+            source: "dotfiles-memories:proddb.md".into(),
+            scope: Some("appledore".into()),
+            tags: vec![],
+            links: vec![],
+            slug: Some("dotfiles/proddb".into()),
+        };
+        engine
+            .remember(curated, Some(("m", &[1.0, 0.0, 0.0, 0.0])))
+            .unwrap();
+
+        for i in 0..3 {
+            let dup = RememberInput {
+                title: format!("Prod DB Copy {i}"),
+                body: "Use proddb IAM reader for production Postgres queries.".into(),
+                memory_type: MemoryType::Semantic,
+                visibility: Visibility::WorkSafe,
+                source: format!("transcript:claude:s{i}.jsonl"),
+                scope: Some("appledore".into()),
+                tags: vec![],
+                links: vec![],
+                slug: Some(format!("live/proddb-dup-{i}")),
+            };
+            engine
+                .remember(dup, Some(("m", &[0.99, 0.05, 0.0, 0.0])))
+                .unwrap();
+        }
+
+        let res = engine
+            .recall_in_scopes(
+                "proddb postgres",
+                Visibility::WorkSafe,
+                &["appledore"],
+                5,
+                false,
+                Some(("m", &[1.0, 0.0, 0.0, 0.0])),
+            )
+            .unwrap();
+        assert_eq!(res.hits[0].slug, "dotfiles/proddb");
+
+        let dry = engine.dedup_memories("m", 0.90, true).unwrap();
+        assert_eq!(dry.superseded_duplicates, 3);
+        assert_eq!(engine.stats().unwrap().total_active, 4);
+
+        let applied = engine.dedup_memories("m", 0.90, false).unwrap();
+        assert_eq!(applied.superseded_duplicates, 3);
+        assert_eq!(engine.stats().unwrap().total_active, 1);
+        assert_eq!(engine.stats().unwrap().total_superseded, 3);
     }
 }

@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use melange_memory::{MemoryEngine, Visibility};
 use memory_server::config::{Config, expand_tilde};
-use memory_server::consolidate::{ReplayOptions, replay_transcripts};
+use memory_server::consolidate::{ReplayOptions, audit_contradictions, replay_transcripts};
 use memory_server::http::build_router;
 use memory_server::llm::LlmBackend;
 use memory_server::mcp::{AppState, index_sources, serve_stdio};
@@ -100,6 +100,22 @@ enum Command {
         #[arg(short, long)]
         output: Option<String>,
     },
+    Dedup {
+        #[arg(long, default_value_t = 0.90)]
+        threshold: f64,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    AuditContradictions {
+        #[arg(long, default_value_t = 0.72)]
+        min_sim: f64,
+        #[arg(long, default_value_t = 0.90)]
+        max_sim: f64,
+        #[arg(long, default_value_t = 60)]
+        limit: usize,
+        #[arg(long)]
+        dry_run: bool,
+    },
     Stats,
 }
 
@@ -120,6 +136,10 @@ enum ReviewAction {
     },
     Reject {
         id: String,
+        #[arg(long, default_value = "default")]
+        policy: String,
+    },
+    Clear {
         #[arg(long, default_value = "default")]
         policy: String,
     },
@@ -285,6 +305,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let proc_item = state.engine.reject_procedure(&id, &scope_refs)?;
                 println!("{}", serde_json::to_string_pretty(&proc_item)?);
             }
+            ReviewAction::Clear { policy } => {
+                let resolved = state.config.resolve_policy(&policy)?;
+                let scope_refs: Vec<&str> =
+                    resolved.read_scopes.iter().map(String::as_str).collect();
+                let rejected = state.engine.reject_all_pending_procedures(&scope_refs)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "rejected_pending": rejected,
+                    }))?
+                );
+            }
         },
         Command::Sync {
             max_per_source,
@@ -328,6 +360,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 print!("{plist}");
             }
+        }
+        Command::Dedup { threshold, dry_run } => {
+            let model_name = state.embedder.model_name();
+            let report = state
+                .engine
+                .dedup_memories(model_name, threshold, dry_run)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Command::AuditContradictions {
+            min_sim,
+            max_sim,
+            limit,
+            dry_run,
+        } => {
+            let report = audit_contradictions(&state, min_sim, max_sim, limit, dry_run).await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::Stats => {
             let stats = state.engine.stats()?;

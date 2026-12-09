@@ -282,7 +282,7 @@ async fn consolidate_ready_transcript(
 
     let scope_refs: Vec<&str> = allowed_scopes.iter().map(String::as_str).collect();
     let existing_context =
-        build_existing_memories_context(state, &rendered, opts.visibility, &scope_refs);
+        build_existing_memories_context(state, &rendered, opts.visibility, &scope_refs).await;
     let cwd_line = parsed
         .cwd
         .as_deref()
@@ -360,6 +360,16 @@ async fn consolidate_ready_transcript(
             }
         }
 
+        if let Some(vec) = embed_vec.as_deref()
+            && let Ok(Some((existing_id, _existing_slug, _sim))) =
+                state
+                    .engine
+                    .find_nearest_active(&item_scope, model_name, vec, 0.90)
+        {
+            let _ = state.engine.reinforce_node(&existing_id);
+            continue;
+        }
+
         state
             .engine
             .remember_in_scope(opts.visibility, &item_scope, input, embed_ref)?;
@@ -426,17 +436,27 @@ fn resolve_item_scope(
     default_scope.to_string()
 }
 
-fn build_existing_memories_context(
+async fn build_existing_memories_context(
     state: &AppState,
     transcript_excerpt: &str,
     visibility: Visibility,
     scopes: &[&str],
 ) -> String {
-    let query_seed: String = transcript_excerpt.chars().take(400).collect();
-    let Ok(res) = state
-        .engine
-        .recall_in_scopes(&query_seed, visibility, scopes, 8, false, None)
-    else {
+    let query_seed: String = transcript_excerpt.chars().take(1200).collect();
+    let qvec = if state.embedder.is_enabled() {
+        state.embedder.embed(&query_seed).await.ok().flatten()
+    } else {
+        None
+    };
+    let model_name = state.embedder.model_name();
+    let Ok(res) = state.engine.recall_in_scopes(
+        &query_seed,
+        visibility,
+        scopes,
+        10,
+        false,
+        qvec.as_deref().map(|v| (model_name, v)),
+    ) else {
         return String::new();
     };
     if res.hits.is_empty() {
@@ -488,4 +508,105 @@ fn strip_code_fences(s: &str) -> &str {
     } else {
         s
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ContradictionAuditReport {
+    pub candidates_checked: usize,
+    pub retired_count: usize,
+    pub retired_titles: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ContradictionBatchResponse {
+    #[serde(default)]
+    retire_ids: Vec<String>,
+}
+
+const CONTRADICTION_SYSTEM_PROMPT: &str = r#"You audit pairs of (CURATED_MEMORY, TRANSCRIPT_MEMORY) to retire outdated or contradicted transcript memories.
+Return ONLY valid JSON: {"retire_ids": ["transcript_id_1", ...]}
+Rules:
+- Include a transcript_id in "retire_ids" ONLY if the transcript memory directly contradicts the curated memory, is obsolete/superseded by it (e.g. recommends a dead credential/route/path, or claims something is "unproven" that the curated memory marks as resolved/verified), or is strictly redundant with the curated memory.
+- Do NOT retire a transcript memory if it adds distinct, still-valid details that complement the curated memory.
+- If none should be retired, return {"retire_ids": []}."#;
+
+pub async fn audit_contradictions(
+    state: &AppState,
+    min_sim: f64,
+    max_sim: f64,
+    limit: usize,
+    dry_run: bool,
+) -> Result<ContradictionAuditReport, ConsolidateError> {
+    let model = state.embedder.model_name();
+    let candidates = state
+        .engine
+        .find_contradiction_candidates(model, min_sim, max_sim, limit)?;
+    let mut report = ContradictionAuditReport {
+        candidates_checked: candidates.len(),
+        ..ContradictionAuditReport::default()
+    };
+    if candidates.is_empty() || dry_run {
+        return Ok(report);
+    }
+
+    let mut any_retired = false;
+    for chunk in candidates.chunks(10) {
+        let mut prompt_lines = Vec::new();
+        for pair in chunk {
+            prompt_lines.push(format!(
+                "PAIR (sim={}):\n  CURATED [{}]: {}\n  {}\n  TRANSCRIPT_ID: {}\n  TRANSCRIPT: {}\n  {}\n",
+                pair.similarity,
+                pair.curated_slug,
+                pair.curated_title,
+                pair.curated_body,
+                pair.transcript_id,
+                pair.transcript_title,
+                pair.transcript_body,
+            ));
+        }
+        let user_prompt = prompt_lines.join("\n---\n");
+        let raw = match state
+            .llm
+            .complete(CONTRADICTION_SYSTEM_PROMPT, &user_prompt)
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                report.errors.push(err.to_string());
+                continue;
+            }
+        };
+        let cleaned = strip_code_fences(&raw);
+        let parsed: Option<ContradictionBatchResponse> =
+            serde_json::from_str(cleaned).ok().or_else(|| {
+                let start = cleaned.find('{')?;
+                let end = cleaned.rfind('}')?;
+                (start < end)
+                    .then(|| serde_json::from_str(&cleaned[start..=end]).ok())
+                    .flatten()
+            });
+        let Some(resp) = parsed else {
+            report
+                .errors
+                .push("failed to parse contradiction batch JSON".into());
+            continue;
+        };
+        for pair in chunk {
+            if resp.retire_ids.contains(&pair.transcript_id)
+                && state
+                    .engine
+                    .mark_superseded(&pair.transcript_id, &pair.curated_id)?
+            {
+                report.retired_count += 1;
+                report.retired_titles.push(pair.transcript_title.clone());
+                any_retired = true;
+            }
+        }
+    }
+
+    if any_retired {
+        state.engine.rebuild_edges()?;
+    }
+    Ok(report)
 }
