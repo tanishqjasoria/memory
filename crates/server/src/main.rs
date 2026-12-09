@@ -116,6 +116,14 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    HookRecall {
+        #[arg(long, default_value = "default")]
+        policy: String,
+        #[arg(long, default_value_t = 3)]
+        limit: usize,
+        #[arg(long, default_value_t = 45.0)]
+        min_score: f64,
+    },
     Stats,
 }
 
@@ -265,10 +273,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let resolved = state.config.resolve_policy(&policy)?;
                 let scope_refs: Vec<&str> =
                     resolved.read_scopes.iter().map(String::as_str).collect();
-                let items =
-                    state
-                        .engine
-                        .list_pending_procedures(&scope_refs, Some(&status), limit)?;
+                let items = state.engine.list_pending_procedures(
+                    resolved.visibility,
+                    &scope_refs,
+                    Some(&status),
+                    limit,
+                )?;
                 println!("{}", serde_json::to_string_pretty(&items)?);
             }
             ReviewAction::Approve { id, policy } => {
@@ -377,6 +387,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let report = audit_contradictions(&state, min_sim, max_sim, limit, dry_run).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
+        Command::HookRecall {
+            policy,
+            limit,
+            min_score,
+        } => {
+            run_hook_recall(&state, &policy, limit, min_score).await?;
+        }
         Command::Stats => {
             let stats = state.engine.stats()?;
             println!("{}", serde_json::to_string_pretty(&stats)?);
@@ -388,4 +405,70 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
+}
+
+async fn run_hook_recall(
+    state: &AppState,
+    policy_name: &str,
+    limit: usize,
+    min_score: f64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Read;
+    let mut raw = String::new();
+    std::io::stdin().read_to_string(&mut raw)?;
+    let parsed: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(_) => return Ok(()),
+    };
+    let Some(prompt) = parsed.get("prompt").and_then(serde_json::Value::as_str) else {
+        return Ok(());
+    };
+    let trimmed = prompt.trim();
+    if trimmed.len() < 12 || trimmed.starts_with('/') {
+        return Ok(());
+    }
+
+    let resolved = state.config.resolve_policy(policy_name)?;
+    let scope_refs: Vec<&str> = resolved.read_scopes.iter().map(String::as_str).collect();
+    let qvec = if state.embedder.is_enabled() {
+        state.embedder.embed(trimmed).await.ok().flatten()
+    } else {
+        None
+    };
+    let model_name = state.embedder.model_name();
+    let Ok(res) = state.engine.recall_in_scopes(
+        trimmed,
+        resolved.visibility,
+        &scope_refs,
+        limit,
+        false,
+        qvec.as_deref().map(|v| (model_name, v)),
+    ) else {
+        return Ok(());
+    };
+
+    let strong: Vec<_> = res
+        .hits
+        .into_iter()
+        .filter(|h| h.score >= min_score)
+        .collect();
+    if strong.is_empty() {
+        return Ok(());
+    }
+
+    let mut lines = vec!["Relevant local memories (from memory-server):".to_string()];
+    for h in strong {
+        lines.push(format!(
+            "- [{} | {}] {}: {}",
+            h.scope, h.slug, h.title, h.snippet
+        ));
+    }
+    let out = serde_json::json!({
+        "hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit",
+            "additionalContext": lines.join("\n")
+        }
+    });
+    println!("{out}");
+    Ok(())
 }

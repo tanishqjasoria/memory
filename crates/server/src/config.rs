@@ -158,6 +158,10 @@ pub struct PolicyConfig {
     pub read_scopes: Vec<String>,
     #[serde(default = "default_scope")]
     pub write_scope: String,
+    #[serde(default)]
+    pub allow_admin: bool,
+    #[serde(default)]
+    pub auth_token: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -166,6 +170,7 @@ pub struct ResolvedPolicy {
     pub visibility: Visibility,
     pub read_scopes: Vec<String>,
     pub write_scope: String,
+    pub allow_admin: bool,
 }
 
 impl Config {
@@ -248,6 +253,7 @@ impl Config {
                 visibility,
                 read_scopes,
                 write_scope: normalize_scope(&p.write_scope),
+                allow_admin: p.allow_admin || name == "default",
             });
         }
         if name == "default" {
@@ -256,9 +262,28 @@ impl Config {
                 visibility: Visibility::PrivateOnly,
                 read_scopes: Vec::new(),
                 write_scope: DEFAULT_SCOPE.to_string(),
+                allow_admin: true,
             });
         }
         Err(ConfigError::Invalid(format!("unknown policy '{name}'")))
+    }
+
+    pub fn has_policy_tokens(&self) -> bool {
+        self.policies.values().any(|p| p.auth_token.is_some())
+    }
+
+    pub fn resolve_policy_by_token(
+        &self,
+        bearer: &str,
+    ) -> Result<Option<ResolvedPolicy>, ConfigError> {
+        for (name, p) in &self.policies {
+            if let Some(raw) = &p.auth_token
+                && resolve_secret(raw)? == bearer
+            {
+                return self.resolve_policy(name).map(Some);
+            }
+        }
+        Ok(None)
     }
 
     pub fn build_embedding_backend(&self) -> Result<EmbeddingBackend, ConfigError> {

@@ -37,6 +37,15 @@ pub struct TranscriptTurn {
     pub role: String,
     pub text: String,
     pub timestamp: Option<String>,
+    #[serde(default)]
+    pub line_index: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct TranscriptChunk {
+    pub text: String,
+    pub last_line: usize,
+    pub latest_timestamp: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -150,7 +159,8 @@ pub fn parse_transcript(
             continue;
         }
 
-        if let Some(turn) = extract_turn(harness, &obj) {
+        if let Some(mut turn) = extract_turn(harness, &obj) {
+            turn.line_index = line_idx;
             turns.push(turn);
         }
     }
@@ -204,6 +214,7 @@ fn extract_turn(harness: Harness, obj: &Value) -> Option<TranscriptTurn> {
                 role,
                 text,
                 timestamp,
+                line_index: 0,
             })
         }
         Harness::Antigravity => {
@@ -222,6 +233,7 @@ fn extract_turn(harness: Harness, obj: &Value) -> Option<TranscriptTurn> {
                 role: role.to_string(),
                 text,
                 timestamp,
+                line_index: 0,
             })
         }
         Harness::Pi => {
@@ -242,6 +254,7 @@ fn extract_turn(harness: Harness, obj: &Value) -> Option<TranscriptTurn> {
                 role: role.to_string(),
                 text,
                 timestamp,
+                line_index: 0,
             })
         }
     }
@@ -279,15 +292,37 @@ fn extract_text_content(content: &Value) -> Option<String> {
     }
 }
 
-pub fn render_transcript_for_llm(turns: &[TranscriptTurn], max_chars: usize) -> String {
-    let mut out = String::new();
+pub fn render_transcript_chunks(
+    turns: &[TranscriptTurn],
+    max_chars: usize,
+) -> Vec<TranscriptChunk> {
+    let mut chunks = Vec::new();
+    let mut cur_text = String::new();
+    let mut cur_last_line = 0usize;
+    let mut cur_ts: Option<String> = None;
+
     for turn in turns {
         let clipped: String = turn.text.chars().take(1500).collect();
         let line = format!("[{}]: {}\n\n", turn.role, clipped);
-        if out.len() + line.len() > max_chars {
-            break;
+        if !cur_text.is_empty() && cur_text.len() + line.len() > max_chars {
+            chunks.push(TranscriptChunk {
+                text: std::mem::take(&mut cur_text),
+                last_line: cur_last_line,
+                latest_timestamp: cur_ts.take(),
+            });
         }
-        out.push_str(&line);
+        cur_text.push_str(&line);
+        cur_last_line = turn.line_index;
+        if let Some(ts) = &turn.timestamp {
+            cur_ts = Some(ts.clone());
+        }
     }
-    out
+    if !cur_text.trim().is_empty() {
+        chunks.push(TranscriptChunk {
+            text: cur_text,
+            last_line: cur_last_line,
+            latest_timestamp: cur_ts,
+        });
+    }
+    chunks
 }

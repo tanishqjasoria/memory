@@ -21,6 +21,7 @@ fn make_input(
         tags: vec!["synthetic".into()],
         links: vec![],
         slug: Some(slug.into()),
+        valid_from: None,
     }
 }
 

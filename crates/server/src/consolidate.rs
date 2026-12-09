@@ -1,7 +1,7 @@
 use crate::llm::LlmError;
 use crate::mcp::AppState;
 use crate::transcripts::{
-    Harness, discover_transcripts, parse_transcript, render_transcript_for_llm,
+    Harness, discover_transcripts, parse_transcript, render_transcript_chunks,
 };
 use chrono::Utc;
 use melange_memory::{
@@ -259,8 +259,8 @@ fn precheck_transcript(
         return Ok(Precheck::SkippedShort);
     }
 
-    let rendered = render_transcript_for_llm(&parsed.turns, 24_000);
-    if rendered.trim().is_empty() {
+    let chunks = render_transcript_chunks(&parsed.turns, 20_000);
+    if chunks.is_empty() {
         return Ok(Precheck::SkippedShort);
     }
 
@@ -278,121 +278,151 @@ async fn consolidate_ready_transcript(
     let existing_wm = state.engine.get_watermark(&path_key)?;
     let start_line = existing_wm.as_ref().map(|w| w.last_line).unwrap_or(0);
     let parsed = parse_transcript(opts.harness, path, start_line)?;
-    let rendered = render_transcript_for_llm(&parsed.turns, 24_000);
+    let chunks = render_transcript_chunks(&parsed.turns, 20_000);
 
     let scope_refs: Vec<&str> = allowed_scopes.iter().map(String::as_str).collect();
-    let existing_context =
-        build_existing_memories_context(state, &rendered, opts.visibility, &scope_refs).await;
     let cwd_line = parsed
         .cwd
         .as_deref()
         .map(|c| format!("Working directory: {c}\n"))
         .unwrap_or_default();
-
-    let user_prompt = format!(
-        "Default scope: {default_scope}\nAllowed Scopes: {}\nHarness: {}\n{cwd_line}Source file: {}\n{}\n\nTranscript:\n{rendered}",
-        allowed_scopes.join(", "),
-        opts.harness.as_str(),
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("transcript"),
-        existing_context,
-    );
-
-    let raw_reply = state
-        .llm
-        .complete(CONSOLIDATION_SYSTEM_PROMPT, &user_prompt)
-        .await?;
-    let payload = parse_extraction_json(&raw_reply)?;
-
     let source_tag = format!("transcript:{}:{}", opts.harness.as_str(), path_key);
+
     let mut facts_created = 0usize;
     let mut facts_superseded = 0usize;
     let mut procedures_queued = 0usize;
 
-    for fact in payload.facts {
-        if fact.title.trim().is_empty() || fact.body.trim().is_empty() {
-            continue;
-        }
-        let item_scope = resolve_item_scope(fact.scope.as_deref(), default_scope, allowed_scopes);
-        let mtype = fact
-            .memory_type
-            .as_deref()
-            .and_then(MemoryType::from_str_loose)
-            .filter(|t| *t != MemoryType::Procedural)
-            .unwrap_or(MemoryType::Semantic);
+    for chunk in chunks {
+        let existing_context =
+            build_existing_memories_context(state, &chunk.text, opts.visibility, &scope_refs).await;
 
-        let embed_vec = embed_text(state, &fact.title, &fact.body).await;
-        let model_name = state.embedder.model_name();
-        let embed_ref = embed_vec.as_deref().map(|v| (model_name, v));
+        let user_prompt = format!(
+            "Default scope: {default_scope}\nAllowed Scopes: {}\nHarness: {}\n{cwd_line}Source file: {}\n{}\n\nTranscript:\n{}",
+            allowed_scopes.join(", "),
+            opts.harness.as_str(),
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("transcript"),
+            existing_context,
+            chunk.text,
+        );
 
-        let input = RememberInput {
-            title: fact.title,
-            body: fact.body,
-            memory_type: mtype,
-            visibility: opts.visibility,
-            source: source_tag.clone(),
-            scope: Some(item_scope.clone()),
-            tags: fact.tags,
-            links: vec![],
-            slug: None,
-        };
+        let raw_reply = state
+            .llm
+            .complete(CONSOLIDATION_SYSTEM_PROMPT, &user_prompt)
+            .await?;
+        let payload = parse_extraction_json(&raw_reply)?;
 
-        if let Some(target_slug) = fact
-            .supersedes_slug
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            match state.engine.supersede_in_scopes(
-                target_slug,
-                opts.visibility,
-                &scope_refs,
-                &item_scope,
-                input.clone(),
-                embed_ref,
-            ) {
-                Ok(_) => {
-                    facts_superseded += 1;
+        for fact in payload.facts {
+            if fact.title.trim().is_empty() || fact.body.trim().is_empty() {
+                continue;
+            }
+            let item_scope =
+                resolve_item_scope(fact.scope.as_deref(), default_scope, allowed_scopes);
+            let mtype = fact
+                .memory_type
+                .as_deref()
+                .and_then(MemoryType::from_str_loose)
+                .filter(|t| *t != MemoryType::Procedural)
+                .unwrap_or(MemoryType::Semantic);
+
+            let embed_vec = embed_text(state, &fact.title, &fact.body).await;
+            let model_name = state.embedder.model_name();
+            let embed_ref = embed_vec.as_deref().map(|v| (model_name, v));
+
+            let input = RememberInput {
+                title: fact.title.clone(),
+                body: fact.body.clone(),
+                memory_type: mtype,
+                visibility: opts.visibility,
+                source: source_tag.clone(),
+                scope: Some(item_scope.clone()),
+                tags: fact.tags.clone(),
+                links: vec![],
+                slug: None,
+                valid_from: chunk.latest_timestamp.clone(),
+            };
+
+            if let Some(target_slug) = fact
+                .supersedes_slug
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                match state.engine.supersede_in_scopes(
+                    target_slug,
+                    opts.visibility,
+                    &scope_refs,
+                    &item_scope,
+                    input.clone(),
+                    embed_ref,
+                ) {
+                    Ok(_) => {
+                        facts_superseded += 1;
+                        continue;
+                    }
+                    Err(MemoryError::NotFound(_)) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+
+            if let Some(vec) = embed_vec.as_deref()
+                && let Ok(Some((existing_id, existing_slug, sim))) = state
+                    .engine
+                    .find_nearest_active(&item_scope, model_name, vec, 0.85)
+            {
+                if sim >= 0.96 {
+                    let _ = state.engine.reinforce_node(&existing_id);
                     continue;
                 }
-                Err(MemoryError::NotFound(_)) => {}
-                Err(e) => return Err(e.into()),
+                state.engine.queue_procedure(QueueProcedureInput {
+                    title: fact.title,
+                    body: fact.body,
+                    scope: item_scope,
+                    visibility: opts.visibility,
+                    source: source_tag.clone(),
+                    tags: fact.tags,
+                    supersedes_slug: Some(existing_slug),
+                    rationale: format!(
+                        "Near match (sim={sim:.2}) to existing memory; queued to avoid silently dropping a correction"
+                    ),
+                })?;
+                procedures_queued += 1;
+                continue;
             }
+
+            state
+                .engine
+                .remember_in_scope(opts.visibility, &item_scope, input, embed_ref)?;
+            facts_created += 1;
         }
 
-        if let Some(vec) = embed_vec.as_deref()
-            && let Ok(Some((existing_id, _existing_slug, _sim))) =
-                state
-                    .engine
-                    .find_nearest_active(&item_scope, model_name, vec, 0.90)
-        {
-            let _ = state.engine.reinforce_node(&existing_id);
-            continue;
+        for proc_item in payload.procedures {
+            if proc_item.title.trim().is_empty() || proc_item.body.trim().is_empty() {
+                continue;
+            }
+            let item_scope =
+                resolve_item_scope(proc_item.scope.as_deref(), default_scope, allowed_scopes);
+            state.engine.queue_procedure(QueueProcedureInput {
+                title: proc_item.title,
+                body: proc_item.body,
+                scope: item_scope,
+                visibility: opts.visibility,
+                source: source_tag.clone(),
+                tags: proc_item.tags,
+                supersedes_slug: proc_item.supersedes_slug.filter(|s| !s.trim().is_empty()),
+                rationale: proc_item.rationale,
+            })?;
+            procedures_queued += 1;
         }
 
-        state
-            .engine
-            .remember_in_scope(opts.visibility, &item_scope, input, embed_ref)?;
-        facts_created += 1;
-    }
-
-    for proc_item in payload.procedures {
-        if proc_item.title.trim().is_empty() || proc_item.body.trim().is_empty() {
-            continue;
-        }
-        let item_scope =
-            resolve_item_scope(proc_item.scope.as_deref(), default_scope, allowed_scopes);
-        state.engine.queue_procedure(QueueProcedureInput {
-            title: proc_item.title,
-            body: proc_item.body,
-            scope: item_scope,
-            visibility: opts.visibility,
-            source: source_tag.clone(),
-            tags: proc_item.tags,
-            supersedes_slug: proc_item.supersedes_slug.filter(|s| !s.trim().is_empty()),
-            rationale: proc_item.rationale,
+        state.engine.upsert_watermark(&IngestionWatermark {
+            source_path: path_key.clone(),
+            harness: opts.harness.as_str().into(),
+            last_line: chunk.last_line + 1,
+            last_mtime_secs: parsed.mtime_secs,
+            scope: default_scope.to_string(),
+            updated_at: Utc::now().to_rfc3339(),
         })?;
-        procedures_queued += 1;
     }
 
     state.engine.upsert_watermark(&IngestionWatermark {

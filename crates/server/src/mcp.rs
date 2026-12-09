@@ -144,7 +144,7 @@ async fn handle_tool_call(
         "memory_recall" => tool_recall(state, policy, &args).await,
         "memory_remember" => tool_remember(state, policy, &args).await,
         "memory_supersede" => tool_supersede(state, policy, &args).await,
-        "memory_index" => tool_index(state, &args).await,
+        "memory_index" => tool_index(state, policy, &args).await,
         "memory_stats" => tool_stats(state),
         "memory_review_list" => tool_review_list(state, policy, &args),
         "memory_review_decide" => tool_review_decide(state, policy, &args).await,
@@ -293,6 +293,7 @@ async fn tool_remember(
         tags,
         links,
         slug,
+        valid_from: None,
     };
 
     let rec = state
@@ -350,6 +351,7 @@ async fn tool_supersede(
         tags,
         links,
         slug,
+        valid_from: None,
     };
 
     let (old_id, rec) = state
@@ -369,7 +371,17 @@ async fn tool_supersede(
     }))
 }
 
-async fn tool_index(state: &AppState, args: &Value) -> Result<Value, String> {
+async fn tool_index(
+    state: &AppState,
+    policy: &ResolvedPolicy,
+    args: &Value,
+) -> Result<Value, String> {
+    if !policy.allow_admin {
+        return Err(format!(
+            "policy '{}' is not permitted to run memory_index",
+            policy.name
+        ));
+    }
     let only = args.get("source").and_then(Value::as_str);
     let report = index_sources(state, only)
         .await
@@ -396,7 +408,7 @@ fn tool_review_list(
     let scope_refs: Vec<&str> = effective_scopes.iter().map(String::as_str).collect();
     let items = state
         .engine
-        .list_pending_procedures(&scope_refs, status, limit)
+        .list_pending_procedures(policy.visibility, &scope_refs, status, limit)
         .map_err(|e| e.to_string())?;
     serde_json::to_value(items).map_err(|e| e.to_string())
 }

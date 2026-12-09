@@ -473,6 +473,7 @@ async fn replay_consolidator_auto_supersedes_facts_and_queues_procedures() {
                 tags: vec!["rain".into()],
                 links: vec![],
                 slug: Some("fraud/rain-hold-old".into()),
+                valid_from: None,
             },
             None,
         )
