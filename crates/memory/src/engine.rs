@@ -1181,6 +1181,14 @@ impl MemoryEngine {
             }
         }
 
+        if let Some(&top_direct) = direct_scores
+            .values()
+            .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+        {
+            let floor = top_direct * 0.45;
+            direct_scores.retain(|_, sc| *sc >= floor);
+        }
+
         let spread = spread_activation(&direct_scores, &adjacency, 0.35, 0.25);
 
         let mut ranked: Vec<(String, f64, u8)> = spread
@@ -2827,5 +2835,54 @@ mod tests {
         assert_eq!(applied.superseded_duplicates, 3);
         assert_eq!(engine.stats().unwrap().total_active, 1);
         assert_eq!(engine.stats().unwrap().total_superseded, 3);
+    }
+
+    #[test]
+    fn relative_score_floor_drops_weak_direct_tail_noise() {
+        let engine = MemoryEngine::open_in_memory(None).unwrap();
+        engine
+            .remember(
+                RememberInput {
+                    title: "Dispute Queued Until Settlement".into(),
+                    body: "pending_submission_to_rain means queued until settlement.".into(),
+                    memory_type: MemoryType::Semantic,
+                    visibility: Visibility::WorkSafe,
+                    source: "dotfiles-memories:dispute.md".into(),
+                    scope: Some("global".into()),
+                    tags: vec!["dispute".into()],
+                    links: vec![],
+                    slug: Some("dotfiles/dispute".into()),
+                },
+                Some(("m", &[1.0, 0.0, 0.0, 0.0])),
+            )
+            .unwrap();
+        engine
+            .remember(
+                RememberInput {
+                    title: "Unrelated Tangential Note".into(),
+                    body: "Mentions settlement once in passing among unrelated paragraphs about coffee and weather.".into(),
+                    memory_type: MemoryType::Semantic,
+                    visibility: Visibility::WorkSafe,
+                    source: "transcript:claude:other.jsonl".into(),
+                    scope: Some("global".into()),
+                    tags: vec![],
+                    links: vec![],
+                    slug: Some("live/tangential".into()),
+                },
+                Some(("m", &[0.0, 1.0, 0.0, 0.0])),
+            )
+            .unwrap();
+
+        let res = engine
+            .recall(
+                "dispute pending_submission_to_rain settlement",
+                Visibility::WorkSafe,
+                5,
+                false,
+                Some(("m", &[1.0, 0.0, 0.0, 0.0])),
+            )
+            .unwrap();
+        assert_eq!(res.hits.len(), 1);
+        assert_eq!(res.hits[0].slug, "dotfiles/dispute");
     }
 }
