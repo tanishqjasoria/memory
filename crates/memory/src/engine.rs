@@ -1,6 +1,7 @@
 use crate::embed::{EmbeddingBackend, cosine_similarity, decode_f32_le, encode_f32_le};
 use crate::graph::{
-    extract_wikilinks, freshness_multiplier, normalize_link_key, spread_activation,
+    extract_entity_anchors, extract_wikilinks, freshness_multiplier, normalize_link_key,
+    spread_activation,
 };
 use crate::types::{
     AttachmentSummary, ContradictionCandidate, DEFAULT_SCOPE, DedupReport, IndexReport,
@@ -242,6 +243,12 @@ impl MemoryEngine {
         };
         let now = Utc::now();
         let now_str = now.to_rfc3339();
+        let valid_from_str = input
+            .valid_from
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&now_str)
+            .to_string();
         let mut links = extract_wikilinks(&input.body);
         for l in &input.links {
             let norm = normalize_link_key(l);
@@ -273,6 +280,7 @@ impl MemoryEngine {
             input.tags,
             links,
             &now_str,
+            &valid_from_str,
             embedding,
             max_scope,
             enforce_scope,
@@ -315,17 +323,18 @@ impl MemoryEngine {
         &self,
         old_id_or_slug: &str,
         max_visibility: Visibility,
-        allowed_scopes: &[&str],
+        _allowed_scopes: &[&str],
         write_scope: &str,
         mut replacement: RememberInput,
         embedding: Option<(&str, &[f32])>,
     ) -> Result<(String, MemoryRecord), MemoryError> {
         let normalized_write = normalize_scope(write_scope);
         replacement.scope = Some(normalized_write.clone());
+        let write_only = [normalized_write.as_str()];
         self.supersede_internal(
             old_id_or_slug,
             Some(max_visibility),
-            allowed_scopes,
+            &write_only,
             Some(&normalized_write),
             replacement,
             embedding,
@@ -589,6 +598,7 @@ impl MemoryEngine {
                 fm.tags,
                 links,
                 &now_str,
+                &now_str,
                 None,
                 None,
                 None,
@@ -686,6 +696,7 @@ impl MemoryEngine {
                 fm.tags,
                 links,
                 &now_str,
+                &now_str,
                 None,
                 None,
                 None,
@@ -741,6 +752,7 @@ impl MemoryEngine {
         tags: Vec<String>,
         links: Vec<String>,
         now_str: &str,
+        valid_from_str: &str,
         embedding: Option<(&str, &[f32])>,
         enforce_max_scope: Option<Visibility>,
         enforce_scope: Option<&str>,
@@ -818,7 +830,7 @@ impl MemoryEngine {
                     r#"INSERT INTO memory_nodes (
                         id, slug, title, body, summary, memory_type, visibility, scope, source,
                         tags_json, links_json, valid_from, superseded_by, reinforced_at, created_at
-                       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, ?12, ?12)"#,
+                       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, ?13, ?13)"#,
                     params![
                         nid,
                         slug,
@@ -831,6 +843,7 @@ impl MemoryEngine {
                         source,
                         tags_json,
                         links_json,
+                        valid_from_str,
                         now_str
                     ],
                 )?;
@@ -863,7 +876,7 @@ impl MemoryEngine {
             source,
             tags,
             links,
-            valid_from: now_str.to_string(),
+            valid_from: valid_from_str.to_string(),
             superseded_by: None,
             reinforced_at: now_str.to_string(),
             created_at,
@@ -897,33 +910,55 @@ impl MemoryEngine {
         Ok(())
     }
 
-    /// Resolve `[[wikilinks]]` into `memory_edges` matching by normalized title, filename stem, or full slug.
     pub fn rebuild_edges(&self) -> Result<usize, MemoryError> {
         let conn = self.conn.lock().expect("memory db lock poisoned");
         let mut lookup: HashMap<String, String> = HashMap::new();
         let mut node_links: Vec<(String, Vec<String>)> = Vec::new();
+        let mut curated_anchors: HashMap<String, Vec<String>> = HashMap::new();
+        let mut transcript_anchors: Vec<(String, Vec<String>)> = Vec::new();
 
         {
+            struct NodeRow {
+                id: String,
+                slug: String,
+                title: String,
+                body: String,
+                source: String,
+                links: Vec<String>,
+            }
             let mut stmt = conn.prepare(
-                "SELECT id, slug, title, links_json FROM memory_nodes WHERE superseded_by IS NULL",
+                "SELECT id, slug, title, body, source, links_json FROM memory_nodes WHERE superseded_by IS NULL",
             )?;
             let rows = stmt.query_map([], |r| {
-                let id: String = r.get(0)?;
-                let slug: String = r.get(1)?;
-                let title: String = r.get(2)?;
-                let links_str: String = r.get(3)?;
-                let links: Vec<String> = serde_json::from_str(&links_str).unwrap_or_default();
-                Ok((id, slug, title, links))
+                let links_str: String = r.get(5)?;
+                Ok(NodeRow {
+                    id: r.get(0)?,
+                    slug: r.get(1)?,
+                    title: r.get(2)?,
+                    body: r.get(3)?,
+                    source: r.get(4)?,
+                    links: serde_json::from_str(&links_str).unwrap_or_default(),
+                })
             })?;
 
             for row in rows {
-                let (id, slug, title, links) = row?;
-                lookup.insert(slug.clone(), id.clone());
-                if let Some(stem) = slug.rsplit('/').next() {
-                    lookup.insert(stem.to_string(), id.clone());
+                let nr = row?;
+                lookup.insert(nr.slug.clone(), nr.id.clone());
+                if let Some(stem) = nr.slug.rsplit('/').next() {
+                    lookup.insert(stem.to_string(), nr.id.clone());
                 }
-                lookup.insert(normalize_link_key(&title), id.clone());
-                node_links.push((id, links));
+                lookup.insert(normalize_link_key(&nr.title), nr.id.clone());
+                let anchors = extract_entity_anchors(&format!("{} {}", nr.title, nr.body));
+                if !anchors.is_empty() {
+                    if nr.source.starts_with("transcript:") {
+                        transcript_anchors.push((nr.id.clone(), anchors));
+                    } else {
+                        for a in anchors {
+                            curated_anchors.entry(a).or_default().push(nr.id.clone());
+                        }
+                    }
+                }
+                node_links.push((nr.id, nr.links));
             }
         }
 
@@ -943,6 +978,20 @@ impl MemoryEngine {
                     {
                         ins_stmt.execute(params![src_id, dst_id])?;
                         count += 1;
+                    }
+                }
+            }
+            for (src_id, anchors) in transcript_anchors {
+                for anchor in anchors {
+                    if let Some(curated_ids) = curated_anchors.get(&anchor) {
+                        for dst_id in curated_ids.iter().take(5) {
+                            if dst_id != &src_id
+                                && inserted.insert((src_id.clone(), dst_id.clone()))
+                            {
+                                ins_stmt.execute(params![src_id, dst_id])?;
+                                count += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -1031,6 +1080,7 @@ impl MemoryEngine {
             conn.query_row(&sql, params_from_iter(bind), |r| r.get::<_, i64>(0))? as usize
         };
 
+        const RRF_K: f64 = 20.0;
         let mut direct_scores: HashMap<String, f64> = HashMap::new();
         {
             struct Bm25Row {
@@ -1039,7 +1089,6 @@ impl MemoryEngine {
                 reinforced_at: String,
                 source: String,
                 valid_from: String,
-                rank: f64,
             }
             let mut sql = String::from(
                 r#"SELECT n.id, n.memory_type, n.reinforced_at, n.source, n.valid_from, bm25(memory_fts, 0.0, 4.0, 2.0, 1.0, 2.5) AS rank
@@ -1066,17 +1115,16 @@ impl MemoryEngine {
                     reinforced_at: r.get(2)?,
                     source: r.get(3)?,
                     valid_from: r.get(4)?,
-                    rank: r.get(5)?,
                 })
             })?;
-            for r in rows {
+            for (rank_idx, r) in rows.enumerate() {
                 let row = r?;
                 let mtype = MemoryType::from_str_loose(&row.mtype).unwrap_or(MemoryType::Semantic);
-                let base = (-row.rank).max(0.05);
                 let fresh = freshness_multiplier(&row.reinforced_at, mtype.max_age_days(), now);
                 let auth = authority_multiplier(&row.source);
                 let recency = recency_multiplier(&row.valid_from, now);
-                direct_scores.insert(row.id, base * fresh * auth * recency);
+                let rrf = 1000.0 / (RRF_K + (rank_idx + 1) as f64);
+                *direct_scores.entry(row.id).or_insert(0.0) += rrf * fresh * auth * recency;
             }
         }
 
@@ -1137,14 +1185,14 @@ impl MemoryEngine {
                     .partial_cmp(&a.sim)
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
-            candidates.truncate(20);
-            for cand in candidates {
+            candidates.truncate(30);
+            for (rank_idx, cand) in candidates.into_iter().enumerate() {
                 let mtype = MemoryType::from_str_loose(&cand.mtype).unwrap_or(MemoryType::Semantic);
                 let fresh = freshness_multiplier(&cand.reinforced_at, mtype.max_age_days(), now);
                 let auth = authority_multiplier(&cand.source);
                 let recency = recency_multiplier(&cand.valid_from, now);
-                let scaled = ((cand.sim - 0.55) / 0.45).clamp(0.0, 1.0) * 6.0;
-                *direct_scores.entry(cand.id).or_insert(0.0) += scaled * fresh * auth * recency;
+                let rrf = 1000.0 / (RRF_K + (rank_idx + 1) as f64);
+                *direct_scores.entry(cand.id).or_insert(0.0) += rrf * fresh * auth * recency;
             }
         }
 
@@ -1181,14 +1229,6 @@ impl MemoryEngine {
             }
         }
 
-        if let Some(&top_direct) = direct_scores
-            .values()
-            .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-        {
-            let floor = top_direct * 0.45;
-            direct_scores.retain(|_, sc| *sc >= floor);
-        }
-
         let spread = spread_activation(&direct_scores, &adjacency, 0.35, 0.25);
 
         let mut ranked: Vec<(String, f64, u8)> = spread
@@ -1204,7 +1244,6 @@ impl MemoryEngine {
         ranked.truncate(limit.clamp(1, 25));
 
         let mut hits = Vec::new();
-        let now_str = now.to_rfc3339();
         for (id, score, via_hop) in ranked {
             let mut sql = String::from(
                 r#"SELECT slug, title, summary, body, memory_type, visibility, scope, source
@@ -1254,17 +1293,12 @@ impl MemoryEngine {
                 source,
             }) = row
             {
-                if via_hop == 0 {
-                    let _ = conn.execute(
-                        "UPDATE memory_nodes SET reinforced_at = ?2 WHERE id = ?1",
-                        params![id, now_str],
-                    );
-                }
                 let vis = match vis_i {
                     0 => Visibility::PublicSafe,
                     1 => Visibility::WorkSafe,
                     _ => Visibility::PrivateOnly,
                 };
+                let snippet = extract_query_passage(&body, query, 260).unwrap_or(summary);
                 hits.push(RecallHit {
                     id,
                     slug,
@@ -1276,7 +1310,7 @@ impl MemoryEngine {
                     source,
                     score: (score * 1000.0).round() / 1000.0,
                     via_hop,
-                    snippet: summary,
+                    snippet,
                     body: if include_body { Some(body) } else { None },
                 });
             }
@@ -1537,6 +1571,7 @@ impl MemoryEngine {
 
     pub fn list_pending_procedures(
         &self,
+        max_visibility: Visibility,
         allowed_scopes: &[&str],
         status: Option<&str>,
         limit: usize,
@@ -1546,9 +1581,9 @@ impl MemoryEngine {
         let mut sql = String::from(
             r#"SELECT id, title, body, scope, visibility, source, tags_json,
                       supersedes_slug, rationale, status, created_at, decided_at
-               FROM pending_procedures WHERE 1=1"#,
+               FROM pending_procedures WHERE visibility <= ?1"#,
         );
-        let mut bind: Vec<SqlValue> = Vec::new();
+        let mut bind: Vec<SqlValue> = vec![SqlValue::from(max_visibility as i64)];
         if let Some(st) = status {
             bind.push(SqlValue::from(st.to_string()));
             sql.push_str(&format!(" AND status = ?{}", bind.len()));
@@ -1623,6 +1658,7 @@ impl MemoryEngine {
             tags: proc_item.tags.clone(),
             links: vec![],
             slug: None,
+            valid_from: None,
         };
 
         let rec = if let Some(target) = proc_item.supersedes_slug.as_deref() {
@@ -2050,6 +2086,65 @@ fn recency_multiplier(valid_from: &str, now: chrono::DateTime<Utc>) -> f64 {
     1.0 + 0.15 / (1.0 + age_days / 30.0)
 }
 
+fn extract_query_passage(body: &str, query: &str, max_chars: usize) -> Option<String> {
+    let terms: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| t.len() >= 3)
+        .filter(|t| {
+            !matches!(
+                t.as_str(),
+                "the"
+                    | "and"
+                    | "for"
+                    | "with"
+                    | "about"
+                    | "what"
+                    | "from"
+                    | "that"
+                    | "this"
+                    | "how"
+            )
+        })
+        .collect();
+    if terms.is_empty() {
+        return None;
+    }
+
+    let lines: Vec<&str> = body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+
+    let mut best_idx = None;
+    let mut best_hits = 0usize;
+    for (idx, line) in lines.iter().enumerate() {
+        let lower = line.to_ascii_lowercase();
+        let hits = terms.iter().filter(|t| lower.contains(t.as_str())).count();
+        if hits > best_hits {
+            best_hits = hits;
+            best_idx = Some(idx);
+        }
+    }
+
+    let start = best_idx?;
+    let mut out = String::new();
+    for line in &lines[start..] {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(line);
+        if out.chars().count() >= max_chars {
+            break;
+        }
+    }
+    Some(out.chars().take(max_chars).collect())
+}
+
 fn normalize_scope_list(scopes: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
     for s in scopes {
@@ -2227,6 +2322,7 @@ mod tests {
                     tags: vec!["ethereum".into()],
                     links: vec![],
                     slug: Some("protocols/eip-7702".into()),
+                    valid_from: None,
                 },
                 None,
             )
@@ -2244,6 +2340,7 @@ mod tests {
                     tags: vec!["ethereum".into()],
                     links: vec![],
                     slug: Some("protocols/account-abstraction".into()),
+                    valid_from: None,
                 },
                 None,
             )
@@ -2261,6 +2358,7 @@ mod tests {
                     tags: vec![],
                     links: vec![],
                     slug: Some("relationships/private-heart".into()),
+                    valid_from: None,
                 },
                 None,
             )
@@ -2304,6 +2402,7 @@ mod tests {
                     tags: vec!["work".into()],
                     links: vec![],
                     slug: Some("live/sprint-demo-v1".into()),
+                    valid_from: None,
                 },
                 None,
             )
@@ -2322,6 +2421,7 @@ mod tests {
                     tags: vec!["work".into()],
                     links: vec![],
                     slug: Some("live/sprint-demo-v2".into()),
+                    valid_from: None,
                 },
                 None,
             )
@@ -2375,6 +2475,7 @@ mod tests {
                     tags: vec![],
                     links: vec![],
                     slug: Some("live/private-travel".into()),
+                    valid_from: None,
                 },
                 None,
             )
@@ -2396,6 +2497,7 @@ mod tests {
                         tags: vec![],
                         links: vec![],
                         slug: None,
+                        valid_from: None,
                     },
                     None,
                 )
@@ -2417,6 +2519,7 @@ mod tests {
                     tags: vec![],
                     links: vec![],
                     slug: None,
+                    valid_from: None,
                 },
                 None,
             )
@@ -2447,6 +2550,7 @@ mod tests {
             tags: vec![],
             links: vec![],
             slug: Some(slug.into()),
+            valid_from: None,
         }
     }
 
@@ -2612,6 +2716,7 @@ mod tests {
                 tags: vec![],
                 links: vec![],
                 slug: Some("protocols/crlf-secret".into()),
+                valid_from: None,
             },
             None,
         );
@@ -2793,6 +2898,7 @@ mod tests {
             tags: vec![],
             links: vec![],
             slug: Some("dotfiles/proddb".into()),
+            valid_from: None,
         };
         engine
             .remember(curated, Some(("m", &[1.0, 0.0, 0.0, 0.0])))
@@ -2809,6 +2915,7 @@ mod tests {
                 tags: vec![],
                 links: vec![],
                 slug: Some(format!("live/proddb-dup-{i}")),
+                valid_from: None,
             };
             engine
                 .remember(dup, Some(("m", &[0.99, 0.05, 0.0, 0.0])))
@@ -2838,13 +2945,13 @@ mod tests {
     }
 
     #[test]
-    fn relative_score_floor_drops_weak_direct_tail_noise() {
+    fn rrf_passage_snippets_entity_links_and_visibility_filtered_procedures() {
         let engine = MemoryEngine::open_in_memory(None).unwrap();
         engine
             .remember(
                 RememberInput {
                     title: "Dispute Queued Until Settlement".into(),
-                    body: "pending_submission_to_rain means queued until settlement.".into(),
+                    body: "Intro line with generic context.\n\nDetails: pending_submission_to_rain means queued until settlement for TXN-10015.".into(),
                     memory_type: MemoryType::Semantic,
                     visibility: Visibility::WorkSafe,
                     source: "dotfiles-memories:dispute.md".into(),
@@ -2852,6 +2959,7 @@ mod tests {
                     tags: vec!["dispute".into()],
                     links: vec![],
                     slug: Some("dotfiles/dispute".into()),
+                    valid_from: Some("2026-12-01T00:00:00Z".into()),
                 },
                 Some(("m", &[1.0, 0.0, 0.0, 0.0])),
             )
@@ -2859,30 +2967,54 @@ mod tests {
         engine
             .remember(
                 RememberInput {
-                    title: "Unrelated Tangential Note".into(),
-                    body: "Mentions settlement once in passing among unrelated paragraphs about coffee and weather.".into(),
+                    title: "Transcript Followup".into(),
+                    body: "Investigated TXN-10015 refund ring settlement behavior.".into(),
                     memory_type: MemoryType::Semantic,
                     visibility: Visibility::WorkSafe,
                     source: "transcript:claude:other.jsonl".into(),
-                    scope: Some("global".into()),
+                    scope: Some("fraud-ops".into()),
                     tags: vec![],
                     links: vec![],
-                    slug: Some("live/tangential".into()),
+                    slug: Some("live/txn-10015".into()),
+                    valid_from: Some("2026-11-01T00:00:00Z".into()),
                 },
                 Some(("m", &[0.0, 1.0, 0.0, 0.0])),
             )
             .unwrap();
 
+        assert!(engine.stats().unwrap().total_edges >= 1);
+
         let res = engine
             .recall(
-                "dispute pending_submission_to_rain settlement",
+                "pending_submission_to_rain queued",
                 Visibility::WorkSafe,
                 5,
                 false,
                 Some(("m", &[1.0, 0.0, 0.0, 0.0])),
             )
             .unwrap();
-        assert_eq!(res.hits.len(), 1);
         assert_eq!(res.hits[0].slug, "dotfiles/dispute");
+        assert!(res.hits[0].snippet.contains("pending_submission_to_rain"));
+
+        engine
+            .queue_procedure(QueueProcedureInput {
+                title: "Private Rule".into(),
+                body: "Secret workflow".into(),
+                scope: "global".into(),
+                visibility: Visibility::PrivateOnly,
+                source: "test".into(),
+                tags: vec![],
+                supersedes_slug: None,
+                rationale: String::new(),
+            })
+            .unwrap();
+        let work_procs = engine
+            .list_pending_procedures(Visibility::WorkSafe, &[], Some("pending"), 20)
+            .unwrap();
+        assert!(work_procs.is_empty());
+        let priv_procs = engine
+            .list_pending_procedures(Visibility::PrivateOnly, &[], Some("pending"), 20)
+            .unwrap();
+        assert_eq!(priv_procs.len(), 1);
     }
 }

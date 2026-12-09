@@ -167,6 +167,8 @@ pub struct RememberInput {
     pub links: Vec<String>,
     #[serde(default)]
     pub slug: Option<String>,
+    #[serde(default)]
+    pub valid_from: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -43,6 +43,44 @@ pub fn normalize_link_key(raw: &str) -> String {
         .replace(['_', ' '], "-")
 }
 
+pub fn extract_entity_anchors(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let tokens: Vec<&str> = text
+        .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '#')
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    for (idx, &tok) in tokens.iter().enumerate() {
+        let upper = tok.to_ascii_uppercase();
+        for prefix in ["TXN-", "CX-", "ENG-"] {
+            if let Some(num) = upper.strip_prefix(prefix)
+                && num.len() >= 2
+                && num.len() <= 6
+                && num.chars().all(|c| c.is_ascii_digit())
+            {
+                let key = format!("ticket:{prefix}{num}");
+                if seen.insert(key.clone()) {
+                    out.push(key);
+                }
+            }
+        }
+        if tok.eq_ignore_ascii_case("rule")
+            && let Some(&next) = tokens.get(idx + 1)
+        {
+            let digits = next.trim_start_matches('#');
+            if digits.len() >= 4 && digits.len() <= 6 && digits.chars().all(|c| c.is_ascii_digit())
+            {
+                let key = format!("rule:{digits}");
+                if seen.insert(key.clone()) {
+                    out.push(key);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Freshness multiplier in `[0.35, 1.0]`.
 /// - `max_age_days == None` -> `1.0` (durable knowledge never decays)
 /// - Within 7-day reinforcement shield -> `1.0`
@@ -156,5 +194,15 @@ mod tests {
         assert_eq!(res["c"].1, 2);
         assert!(res["a"].0 > res["b"].0);
         assert!(res["b"].0 > res["c"].0);
+    }
+
+    #[test]
+    fn extracts_ticket_and_rule_entity_anchors() {
+        let anchors =
+            extract_entity_anchors("Investigated TXN-10015 and CX-442 for Sardine rule 6468.");
+        assert_eq!(
+            anchors,
+            vec!["ticket:TXN-10015", "ticket:CX-442", "rule:6468"]
+        );
     }
 }

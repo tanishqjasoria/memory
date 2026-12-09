@@ -26,35 +26,62 @@ async fn mcp_endpoint(
     headers: HeaderMap,
     Json(req): Json<JsonRpcRequest>,
 ) -> Response {
-    if let Some(expected) = &state.auth_token {
-        let provided = headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.strip_prefix("Bearer "));
-        if provided != Some(expected.as_str()) {
+    let bearer = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "));
+
+    let policy = if state.config.has_policy_tokens() {
+        let Some(tok) = bearer else {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "unauthorized" })),
+            )
+                .into_response();
+        };
+        match state.config.resolve_policy_by_token(tok) {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "error": "unauthorized" })),
+                )
+                    .into_response();
+            }
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": err.to_string() })),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        if let Some(expected) = &state.auth_token
+            && bearer != Some(expected.as_str())
+        {
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({ "error": "unauthorized" })),
             )
                 .into_response();
         }
-    }
+        let policy_name = headers
+            .get("x-memory-policy")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
 
-    let policy_name = headers
-        .get("x-memory-policy")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("default");
-
-    let policy = match state.config.resolve_policy(policy_name) {
-        Ok(p) => p,
-        Err(err) => {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(json!({ "error": err.to_string() })),
-            )
-                .into_response();
+        match state.config.resolve_policy(policy_name) {
+            Ok(p) => p,
+            Err(err) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": err.to_string() })),
+                )
+                    .into_response();
+            }
         }
     };
 
