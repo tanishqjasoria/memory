@@ -237,6 +237,8 @@ async fn tool_recall(
                     "source": h.source,
                     "score": h.score,
                     "via_hop": h.via_hop,
+                    "sim": h.sim,
+                    "id_match": h.id_match,
                     "snippet": h.snippet,
                 })
             })

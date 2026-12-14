@@ -1050,7 +1050,7 @@ impl MemoryEngine {
         let id_query = build_identifier_query(query);
         if fts_query.is_empty() && id_query.is_empty() {
             return Err(MemoryError::BadRequest(
-                "recall query must contain at least one alphanumeric term".into(),
+                "recall query has no searchable terms: add a topic, name or identifier (common words such as \"lets do it\" are ignored)".into(),
             ));
         }
 
