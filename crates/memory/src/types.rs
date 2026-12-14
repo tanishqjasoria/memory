@@ -182,6 +182,10 @@ pub struct RecallHit {
     pub source: String,
     pub score: f64,
     pub via_hop: u8,
+    #[serde(default)]
+    pub sim: Option<f64>,
+    #[serde(default)]
+    pub id_match: bool,
     pub snippet: String,
     pub body: Option<String>,
 }

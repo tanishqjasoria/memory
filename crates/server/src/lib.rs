@@ -1,5 +1,7 @@
 pub mod config;
 pub mod consolidate;
+pub mod eval;
+pub mod hook;
 pub mod http;
 pub mod llm;
 pub mod mcp;

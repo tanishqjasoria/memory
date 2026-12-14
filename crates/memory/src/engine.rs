@@ -422,7 +422,7 @@ impl MemoryEngine {
     ) -> Result<Vec<(String, String)>, MemoryError> {
         let conn = self.conn.lock().expect("memory db lock poisoned");
         let mut stmt = conn.prepare(
-            r#"SELECT n.id, n.title, n.body
+            r#"SELECT n.id, n.title, n.summary, n.body
                FROM memory_nodes n
                LEFT JOIN memory_embeddings e ON e.node_id = n.id AND e.model = ?1
                WHERE n.superseded_by IS NULL AND e.node_id IS NULL
@@ -431,9 +431,9 @@ impl MemoryEngine {
         let rows = stmt.query_map(params![model, limit as i64], |r| {
             let id: String = r.get(0)?;
             let title: String = r.get(1)?;
-            let body: String = r.get(2)?;
-            let excerpt: String = body.chars().take(1800).collect();
-            Ok((id, format!("{title}\n\n{excerpt}")))
+            let summary: String = r.get(2)?;
+            let body: String = r.get(3)?;
+            Ok((id, embedding_text(&title, &summary, &body)))
         })?;
         let mut out = Vec::new();
         for row in rows {
@@ -681,7 +681,11 @@ impl MemoryEngine {
                 }
             }
 
-            let summary = build_summary(body, 260);
+            let summary = fm
+                .description
+                .clone()
+                .filter(|d| !d.trim().is_empty())
+                .unwrap_or_else(|| build_summary(body, 260));
             let source = format!("{prefix}:{rel_str}");
 
             self.upsert_node_internal(
@@ -762,9 +766,10 @@ impl MemoryEngine {
         let tags_text = tags.join(" ");
         let conn = self.conn.lock().expect("memory db lock poisoned");
 
-        let existing: Option<(String, String, String, String, i64, String, String)> = conn
+        type ExistingRow = (String, String, String, String, String, i64, String, String);
+        let existing: Option<ExistingRow> = conn
             .query_row(
-                "SELECT id, created_at, title, body, visibility, scope, source FROM memory_nodes WHERE slug = ?1",
+                "SELECT id, created_at, title, body, summary, visibility, scope, source FROM memory_nodes WHERE slug = ?1",
                 params![slug],
                 |r| {
                     Ok((
@@ -775,13 +780,14 @@ impl MemoryEngine {
                         r.get(4)?,
                         r.get(5)?,
                         r.get(6)?,
+                        r.get(7)?,
                     ))
                 },
             )
             .optional()?;
 
         let (id, created_at) = match existing {
-            Some((eid, c, old_title, old_body, old_vis, old_scope, old_source)) => {
+            Some((eid, c, old_title, old_body, old_summary, old_vis, old_scope, old_source)) => {
                 if let Some(max_scope) = enforce_max_scope
                     && (old_vis > max_scope as i64 || old_source.starts_with("appledore:"))
                 {
@@ -796,7 +802,7 @@ impl MemoryEngine {
                         "cannot overwrite slug '{slug}' owned by another scope"
                     )));
                 }
-                if old_title != title || old_body != body {
+                if old_title != title || old_body != body || old_summary != summary {
                     conn.execute(
                         "DELETE FROM memory_embeddings WHERE node_id = ?1",
                         params![eid],
@@ -1041,7 +1047,8 @@ impl MemoryEngine {
         query_embedding: Option<(&str, &[f32])>,
     ) -> Result<RecallResult, MemoryError> {
         let fts_query = build_fts_query(query);
-        if fts_query.is_empty() {
+        let id_query = build_identifier_query(query);
+        if fts_query.is_empty() && id_query.is_empty() {
             return Err(MemoryError::BadRequest(
                 "recall query must contain at least one alphanumeric term".into(),
             ));
@@ -1052,7 +1059,9 @@ impl MemoryEngine {
         let max_vis = channel_scope as i64;
         let scopes = normalize_scope_list(allowed_scopes);
 
-        let filtered_out_count: usize = if scopes.is_empty() {
+        let filtered_out_count: usize = if fts_query.is_empty() {
+            0
+        } else if scopes.is_empty() {
             conn.query_row(
                 r#"SELECT COUNT(*)
                    FROM memory_fts f
@@ -1082,53 +1091,34 @@ impl MemoryEngine {
 
         const RRF_K: f64 = 20.0;
         let mut direct_scores: HashMap<String, f64> = HashMap::new();
-        {
-            struct Bm25Row {
-                id: String,
-                mtype: String,
-                reinforced_at: String,
-                source: String,
-                valid_from: String,
+        let mut id_matches: HashSet<String> = HashSet::new();
+        let channels = [
+            (fts_query, 30usize, 1.0f64, false),
+            (id_query, 10, 2.0, true),
+        ];
+        for (match_expr, cap, weight, is_id) in channels {
+            if match_expr.is_empty() {
+                continue;
             }
-            let mut sql = String::from(
-                r#"SELECT n.id, n.memory_type, n.reinforced_at, n.source, n.valid_from, bm25(memory_fts, 0.0, 4.0, 2.0, 1.0, 2.5) AS rank
-                   FROM memory_fts f
-                   JOIN memory_nodes n ON n.id = f.node_id
-                   WHERE memory_fts MATCH ?1
-                     AND n.superseded_by IS NULL
-                     AND n.visibility <= ?2"#,
-            );
-            let mut bind = vec![SqlValue::from(fts_query), SqlValue::from(max_vis)];
-            if !scopes.is_empty() {
-                let ph = scope_placeholders(3, scopes.len());
-                sql.push_str(&format!(" AND n.scope IN ({ph})"));
-                for s in &scopes {
-                    bind.push(SqlValue::from(s.clone()));
-                }
-            }
-            sql.push_str(" ORDER BY rank ASC LIMIT 30");
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(params_from_iter(bind), |r| {
-                Ok(Bm25Row {
-                    id: r.get(0)?,
-                    mtype: r.get(1)?,
-                    reinforced_at: r.get(2)?,
-                    source: r.get(3)?,
-                    valid_from: r.get(4)?,
-                })
-            })?;
-            for (rank_idx, r) in rows.enumerate() {
-                let row = r?;
+            for (rank_idx, row) in fts_ranked(&conn, &match_expr, max_vis, &scopes, cap)?
+                .into_iter()
+                .enumerate()
+            {
                 let mtype = MemoryType::from_str_loose(&row.mtype).unwrap_or(MemoryType::Semantic);
                 let fresh = freshness_multiplier(&row.reinforced_at, mtype.max_age_days(), now);
                 let auth = authority_multiplier(&row.source);
                 let recency = recency_multiplier(&row.valid_from, now);
                 let rrf = 1000.0 / (RRF_K + (rank_idx + 1) as f64);
-                *direct_scores.entry(row.id).or_insert(0.0) += rrf * fresh * auth * recency;
+                if is_id {
+                    id_matches.insert(row.id.clone());
+                }
+                *direct_scores.entry(row.id).or_insert(0.0) +=
+                    weight * rrf * fresh * auth * recency;
             }
         }
 
         let mut used_embeddings = false;
+        let mut sims: HashMap<String, f64> = HashMap::new();
         if let Some((model, qvec)) = query_embedding {
             struct EmbedCandidate {
                 id: String,
@@ -1169,6 +1159,7 @@ impl MemoryEngine {
                 used_embeddings = true;
                 let vec = decode_f32_le(&blob);
                 let sim = cosine_similarity(qvec, &vec);
+                sims.insert(id.clone(), sim);
                 if sim >= 0.55 {
                     candidates.push(EmbedCandidate {
                         id,
@@ -1299,6 +1290,8 @@ impl MemoryEngine {
                     _ => Visibility::PrivateOnly,
                 };
                 let snippet = extract_query_passage(&body, query, 260).unwrap_or(summary);
+                let sim = sims.get(&id).map(|s| (s * 1000.0).round() / 1000.0);
+                let id_match = id_matches.contains(&id);
                 hits.push(RecallHit {
                     id,
                     slug,
@@ -1310,6 +1303,8 @@ impl MemoryEngine {
                     source,
                     score: (score * 1000.0).round() / 1000.0,
                     via_hop,
+                    sim,
+                    id_match,
                     snippet,
                     body: if include_body { Some(body) } else { None },
                 });
@@ -2167,20 +2162,148 @@ fn scope_placeholders(offset: usize, count: usize) -> String {
 // Helpers: FTS query sanitizer, frontmatter parser, wiki walker
 // ---------------------------------------------------------------------------
 
-fn build_fts_query(raw: &str) -> String {
-    let tokens: Vec<String> = raw
-        .split(|c: char| !c.is_alphanumeric() && c != '-')
+const QUERY_STOPWORDS: &[&str] = &[
+    "about", "after", "again", "all", "also", "am", "an", "and", "any", "are", "as", "at", "be",
+    "been", "before", "but", "by", "can", "could", "did", "do", "does", "doing", "done", "for",
+    "from", "get", "got", "had", "has", "have", "here", "how", "if", "in", "into", "is", "it",
+    "its", "just", "lets", "let", "like", "me", "more", "my", "need", "no", "not", "now", "of",
+    "ok", "okay", "on", "one", "only", "or", "other", "our", "out", "please", "properly", "so",
+    "some", "such", "than", "that", "the", "their", "them", "then", "there", "these", "they",
+    "this", "those", "to", "up", "us", "was", "we", "were", "what", "when", "where", "which",
+    "while", "who", "why", "will", "with", "would", "yes", "you", "your",
+];
+
+fn is_query_stopword(token: &str) -> bool {
+    QUERY_STOPWORDS.contains(&token)
+}
+
+pub fn query_content_terms(raw: &str) -> Vec<String> {
+    raw.split(|c: char| !c.is_alphanumeric() && c != '-')
         .map(|t| t.trim().trim_matches('-').to_ascii_lowercase())
-        .filter(|t| t.len() >= 2)
-        .filter(|t| {
-            !matches!(
-                t.as_str(),
-                "the" | "and" | "for" | "with" | "about" | "what" | "from" | "that" | "this"
-            )
-        })
+        .filter(|t| t.len() >= 2 && !is_query_stopword(t))
+        .collect()
+}
+
+fn build_fts_query(raw: &str) -> String {
+    query_content_terms(raw)
+        .into_iter()
         .map(|t| format!("\"{}\"", t.replace('"', "")))
-        .collect();
-    tokens.join(" OR ")
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+fn extract_identifiers(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let separators = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                ',' | '/'
+                    | '#'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '<'
+                    | '>'
+                    | '`'
+                    | '"'
+                    | '\''
+                    | '?'
+                    | '&'
+                    | '='
+            )
+    };
+    for token in raw.split(separators) {
+        let t = token
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_ascii_lowercase();
+        if t.is_empty() {
+            continue;
+        }
+        let is_email = t.contains('@') && t.contains('.');
+        let is_hex =
+            t.starts_with("0x") && t.len() >= 10 && t[2..].chars().all(|c| c.is_ascii_hexdigit());
+        let is_ticket = t.split_once('-').is_some_and(|(k, n)| {
+            (2..=8).contains(&k.len())
+                && k.chars().all(|c| c.is_ascii_alphabetic())
+                && n.len() >= 2
+                && n.chars().all(|c| c.is_ascii_digit())
+        });
+        let is_number = t.len() >= 4
+            && t.chars().all(|c| c.is_ascii_digit())
+            && !(t.len() == 4 && (t.starts_with("19") || t.starts_with("20")));
+        if (is_email || is_hex || is_ticket || is_number) && !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+fn build_identifier_query(raw: &str) -> String {
+    extract_identifiers(raw)
+        .into_iter()
+        .map(|t| format!("\"{}\"", t.replace('"', "")))
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+struct FtsRow {
+    id: String,
+    mtype: String,
+    reinforced_at: String,
+    source: String,
+    valid_from: String,
+}
+
+fn fts_ranked(
+    conn: &Connection,
+    match_expr: &str,
+    max_vis: i64,
+    scopes: &[String],
+    cap: usize,
+) -> Result<Vec<FtsRow>, MemoryError> {
+    let mut sql = String::from(
+        r#"SELECT n.id, n.memory_type, n.reinforced_at, n.source, n.valid_from, bm25(memory_fts, 0.0, 4.0, 2.0, 1.0, 2.5) AS rank
+           FROM memory_fts f
+           JOIN memory_nodes n ON n.id = f.node_id
+           WHERE memory_fts MATCH ?1
+             AND n.superseded_by IS NULL
+             AND n.visibility <= ?2"#,
+    );
+    let mut bind = vec![
+        SqlValue::from(match_expr.to_string()),
+        SqlValue::from(max_vis),
+    ];
+    if !scopes.is_empty() {
+        let ph = scope_placeholders(3, scopes.len());
+        sql.push_str(&format!(" AND n.scope IN ({ph})"));
+        for s in scopes {
+            bind.push(SqlValue::from(s.clone()));
+        }
+    }
+    sql.push_str(&format!(" ORDER BY rank ASC LIMIT {cap}"));
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(bind), |r| {
+        Ok(FtsRow {
+            id: r.get(0)?,
+            mtype: r.get(1)?,
+            reinforced_at: r.get(2)?,
+            source: r.get(3)?,
+            valid_from: r.get(4)?,
+        })
+    })?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(MemoryError::from)
+}
+
+fn embedding_text(title: &str, summary: &str, body: &str) -> String {
+    let excerpt: String = body.chars().take(1800).collect();
+    if summary.is_empty() || excerpt.starts_with(summary) {
+        format!("{title}\n\n{excerpt}")
+    } else {
+        format!("{title}\n{summary}\n\n{excerpt}")
+    }
 }
 
 fn build_summary(body: &str, max_chars: usize) -> String {
@@ -2196,6 +2319,7 @@ fn build_summary(body: &str, max_chars: usize) -> String {
 #[derive(Default)]
 struct Frontmatter {
     title: Option<String>,
+    description: Option<String>,
     visibility: Option<String>,
     memory_type: Option<String>,
     tags: Vec<String>,
@@ -2258,6 +2382,7 @@ fn parse_frontmatter(raw: &str) -> (Frontmatter, &str) {
         let unquoted = val.trim_matches('"').trim_matches('\'').to_string();
         match key {
             "title" => fm.title = Some(unquoted),
+            "description" => fm.description = Some(unquoted),
             "visibility" => fm.visibility = Some(unquoted),
             "memory_type" | "type" => {
                 if key == "memory_type" || fm.memory_type.is_none() {
@@ -2293,7 +2418,9 @@ fn collect_md_files(dir: &Path, out: &mut Vec<PathBuf>) {
         }
         if path.is_dir() {
             collect_md_files(&path, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
+        } else if path.extension().and_then(|e| e.to_str()) == Some("md")
+            && !name.eq_ignore_ascii_case("MEMORY.md")
+        {
             out.push(path);
         }
     }
@@ -3016,5 +3143,137 @@ mod tests {
             .list_pending_procedures(Visibility::PrivateOnly, &[], Some("pending"), 20)
             .unwrap();
         assert_eq!(priv_procs.len(), 1);
+    }
+    #[test]
+    fn identifiers_cover_prs_tickets_hex_and_emails_but_not_years_or_dates() {
+        let ids = extract_identifiers(
+            "review https://github.com/etherfi-protocol/cash-be/pull/11931 for TXN-10120, PR #11844, \
+             wallet 0xA64752aBcDeF00, mail Someone@Example.com, in 2026 on 2026-12-08, 400k and 100gb",
+        );
+        assert_eq!(
+            ids,
+            vec![
+                "11931",
+                "txn-10120",
+                "11844",
+                "0xa64752abcdef00",
+                "someone@example.com"
+            ]
+        );
+        assert!(extract_identifiers("lets do it").is_empty());
+        assert!(extract_identifiers("0x12 and 123").is_empty());
+    }
+
+    #[test]
+    fn content_terms_drop_conversational_stopwords() {
+        assert!(query_content_terms("can we now do it please").is_empty());
+        assert_eq!(
+            query_content_terms("lets freeze the cards"),
+            vec!["freeze", "cards"]
+        );
+    }
+
+    #[test]
+    fn identifier_match_outranks_term_overlap_and_is_flagged() {
+        let engine = MemoryEngine::open_in_memory(None).unwrap();
+        let mut inputs = vec![(
+            "live/target".to_string(),
+            "Note".to_string(),
+            "Follow-up for #11844.".to_string(),
+        )];
+        for i in 0..2 {
+            inputs.push((
+                format!("live/distractor-{i}"),
+                "Refund review guard".to_string(),
+                format!("Review the refund guard and spend basis in cash-be, item {i}."),
+            ));
+        }
+        for i in 0..20 {
+            inputs.push((
+                format!("live/filler-{i}"),
+                format!("Filler {i}"),
+                format!("Unrelated note number {i} about lunch."),
+            ));
+        }
+        for (slug, title, body) in &inputs {
+            engine
+                .remember(live_input(slug, title, body), None)
+                .unwrap();
+        }
+        let res = engine
+            .recall(
+                "review the refund guard spend basis cash-be PR 11844",
+                Visibility::PrivateOnly,
+                3,
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(res.hits[0].slug, "live/target");
+        assert!(res.hits[0].id_match);
+        assert!(res.hits.iter().skip(1).all(|h| !h.id_match));
+        assert!(res.hits.iter().all(|h| h.sim.is_none()));
+    }
+
+    #[test]
+    fn identifier_only_queries_are_accepted() {
+        let engine = MemoryEngine::open_in_memory(None).unwrap();
+        engine
+            .remember(
+                live_input("live/t", "Ticket", "Tracked under TXN-10360."),
+                None,
+            )
+            .unwrap();
+        let res = engine
+            .recall("TXN-10360", Visibility::PrivateOnly, 3, false, None)
+            .unwrap();
+        assert_eq!(res.hits.len(), 1);
+        assert!(res.hits[0].id_match);
+    }
+
+    #[test]
+    fn recall_reports_cosine_similarity_for_embedded_hits() {
+        let engine = MemoryEngine::open_in_memory(None).unwrap();
+        let rec = engine
+            .remember(live_input("live/v", "Vector", "freeze pacing note"), None)
+            .unwrap();
+        engine.upsert_embedding(&rec.id, "m", &[1.0, 0.0]).unwrap();
+        let res = engine
+            .recall(
+                "freeze",
+                Visibility::PrivateOnly,
+                3,
+                false,
+                Some(("m", &[0.6, 0.8])),
+            )
+            .unwrap();
+        assert_eq!(res.hits[0].sim, Some(0.6));
+    }
+
+    #[test]
+    fn memory_index_files_are_not_indexed() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("MEMORY.md"),
+            "- [Freeze](freeze.md) - pacing",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("freeze.md"),
+            "Freeze pacing is 30 writes a minute.",
+        )
+        .unwrap();
+        let engine = MemoryEngine::open_in_memory(None).unwrap();
+        let report = engine
+            .index_markdown_dir("mem", dir.path(), "global", Visibility::WorkSafe)
+            .unwrap();
+        assert_eq!(report.indexed, 1);
+        let res = engine
+            .recall("freeze pacing", Visibility::WorkSafe, 5, false, None)
+            .unwrap();
+        assert_eq!(
+            res.hits.iter().map(|h| h.slug.as_str()).collect::<Vec<_>>(),
+            vec!["mem/freeze"]
+        );
     }
 }
