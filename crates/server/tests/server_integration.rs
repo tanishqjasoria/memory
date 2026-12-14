@@ -490,6 +490,7 @@ async fn replay_consolidator_auto_supersedes_facts_and_queues_procedures() {
         min_turns: 2,
         include_subagents: false,
         concurrency: 2,
+        extract_procedures: true,
         dry_run: false,
     };
 

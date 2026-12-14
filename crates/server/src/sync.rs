@@ -46,6 +46,7 @@ pub async fn run_sync_once(
                 min_turns: ts.min_turns,
                 include_subagents: false,
                 concurrency: 2,
+                extract_procedures: ts.extract_procedures,
                 dry_run: false,
             };
             let report = match replay_transcripts(state, &opts).await {
