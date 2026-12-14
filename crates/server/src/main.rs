@@ -2,6 +2,8 @@ use clap::{Parser, Subcommand};
 use melange_memory::{MemoryEngine, Visibility};
 use memory_server::config::{Config, expand_tilde};
 use memory_server::consolidate::{ReplayOptions, audit_contradictions, replay_transcripts};
+use memory_server::eval::{injected, load_cases, run_cases, score_gate};
+use memory_server::hook::{HookGate, build_query, candidates, is_follow_up, last_assistant_text};
 use memory_server::http::build_router;
 use memory_server::llm::LlmBackend;
 use memory_server::mcp::{AppState, index_sources, serve_stdio};
@@ -125,6 +127,26 @@ enum Command {
         limit: usize,
         #[arg(long, default_value_t = 45.0)]
         min_score: f64,
+        #[arg(long, default_value_t = 0.0)]
+        min_sim: f64,
+    },
+    Eval {
+        #[arg(long)]
+        cases: PathBuf,
+        #[arg(short, long, default_value = "default")]
+        policy: String,
+        #[arg(short, long, default_value_t = 3)]
+        limit: usize,
+        #[arg(long)]
+        no_context: bool,
+        #[arg(long, default_value_t = 0.0)]
+        min_score: f64,
+        #[arg(long, default_value_t = 0.0)]
+        min_sim: f64,
+        #[arg(long)]
+        sweep: bool,
+        #[arg(long)]
+        show: bool,
     },
     Stats,
 }
@@ -395,8 +417,47 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             policy,
             limit,
             min_score,
+            min_sim,
         } => {
-            run_hook_recall(&state, &policy, limit, min_score).await?;
+            run_hook_recall(&state, &policy, limit, HookGate { min_score, min_sim }).await?;
+        }
+        Command::Eval {
+            cases,
+            policy,
+            limit,
+            no_context,
+            min_score,
+            min_sim,
+            sweep,
+            show,
+        } => {
+            let loaded = load_cases(&expand_tilde(&cases.to_string_lossy()))?;
+            let runs = run_cases(&state, &policy, loaded, limit, !no_context).await?;
+            if sweep {
+                for s in [0.0, 45.0, 80.0, 100.0, 120.0, 140.0, 160.0, 200.0] {
+                    for m in [0.0, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85] {
+                        let report = score_gate(
+                            &runs,
+                            HookGate {
+                                min_score: s,
+                                min_sim: m,
+                            },
+                        );
+                        println!("{}", serde_json::to_string(&report)?);
+                    }
+                }
+            } else {
+                let gate = HookGate { min_score, min_sim };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&score_gate(&runs, gate))?
+                );
+                if show {
+                    for h in injected(&runs, gate) {
+                        println!("{}", serde_json::to_string(&h)?);
+                    }
+                }
+            }
         }
         Command::Stats => {
             let stats = state.engine.stats()?;
@@ -415,7 +476,7 @@ async fn run_hook_recall(
     state: &AppState,
     policy_name: &str,
     limit: usize,
-    min_score: f64,
+    gate: HookGate,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::Read;
     let mut raw = String::new();
@@ -428,34 +489,22 @@ async fn run_hook_recall(
         return Ok(());
     };
     let trimmed = prompt.trim();
-    if trimmed.len() < 12 || trimmed.starts_with('/') {
+    if trimmed.len() < 6 || trimmed.starts_with('/') {
         return Ok(());
     }
-
-    let resolved = state.config.resolve_policy(policy_name)?;
-    let scope_refs: Vec<&str> = resolved.read_scopes.iter().map(String::as_str).collect();
-    let qvec = if state.embedder.is_enabled() {
-        state.embedder.embed(trimmed).await.ok().flatten()
+    let context = if is_follow_up(trimmed) {
+        parsed
+            .get("transcript_path")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|p| last_assistant_text(std::path::Path::new(p)))
     } else {
         None
     };
-    let model_name = state.embedder.model_name();
-    let Ok(res) = state.engine.recall_in_scopes(
-        trimmed,
-        resolved.visibility,
-        &scope_refs,
-        limit,
-        false,
-        qvec.as_deref().map(|v| (model_name, v)),
-    ) else {
+    let query = build_query(trimmed, context.as_deref());
+    let Ok(hits) = candidates(state, policy_name, &query, limit).await else {
         return Ok(());
     };
-
-    let strong: Vec<_> = res
-        .hits
-        .into_iter()
-        .filter(|h| h.score >= min_score)
-        .collect();
+    let strong: Vec<_> = hits.into_iter().filter(|h| gate.admits(h)).collect();
     if strong.is_empty() {
         return Ok(());
     }
