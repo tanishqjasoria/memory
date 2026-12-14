@@ -615,3 +615,65 @@ max_per_run = 2
     assert!(plist.contains("<integer>1800</integer>"));
     assert!(plist.contains("--max-per-source"));
 }
+
+#[tokio::test]
+async fn mcp_compact_recall_reports_identifier_matches_and_explains_empty_queries() {
+    let dir = tempdir().unwrap();
+    let fraud_dir = dir.path().join("fraud");
+    let personal_dir = dir.path().join("personal");
+    std::fs::create_dir_all(&fraud_dir).unwrap();
+    std::fs::create_dir_all(&personal_dir).unwrap();
+    std::fs::write(
+        fraud_dir.join("harness.md"),
+        "---\ntitle: Harness ticket\n---\n\nThe regression harness is tracked under TXN-10360.",
+    )
+    .unwrap();
+
+    let app = build_router(test_state(None, &fraud_dir, &personal_dir));
+    let call = |id: u64, name: &str, arguments: Value| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        })
+    };
+
+    let (_, idx) = post_mcp(
+        &app,
+        None,
+        Some("default"),
+        call(1, "memory_index", json!({})),
+    )
+    .await;
+    assert_eq!(idx["result"]["isError"], false);
+
+    let (_, recall) = post_mcp(
+        &app,
+        None,
+        Some("fraud-ops"),
+        call(
+            2,
+            "memory_recall",
+            json!({ "query": "status of TXN-10360" }),
+        ),
+    )
+    .await;
+    let payload: Value =
+        serde_json::from_str(recall["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let hit = &payload["hits"][0];
+    assert_eq!(hit["title"], "Harness ticket");
+    assert_eq!(hit["id_match"], true);
+    assert!(hit.get("sim").is_some(), "{hit}");
+
+    let (_, empty) = post_mcp(
+        &app,
+        None,
+        Some("fraud-ops"),
+        call(3, "memory_recall", json!({ "query": "lets do it" })),
+    )
+    .await;
+    assert_eq!(empty["result"]["isError"], true);
+    let message = empty["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(message.contains("no searchable terms"), "{message}");
+}
