@@ -68,6 +68,8 @@ enum Command {
         #[arg(long, default_value_t = 3)]
         concurrency: usize,
         #[arg(long)]
+        extract_procedures: bool,
+        #[arg(long)]
         dry_run: bool,
     },
     Review {
@@ -241,6 +243,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             min_turns,
             include_subagents,
             concurrency,
+            extract_procedures,
             dry_run,
         } => {
             let parsed_harness = Harness::from_str_loose(&harness).ok_or_else(|| {
@@ -259,6 +262,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 min_turns,
                 include_subagents,
                 concurrency,
+                extract_procedures,
                 dry_run,
             };
             let report = replay_transcripts(&state, &opts).await?;

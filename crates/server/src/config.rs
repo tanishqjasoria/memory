@@ -148,6 +148,8 @@ pub struct TranscriptSourceConfig {
     pub min_turns: usize,
     #[serde(default)]
     pub max_per_run: Option<usize>,
+    #[serde(default)]
+    pub extract_procedures: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -2070,7 +2070,7 @@ fn authority_multiplier(source: &str) -> f64 {
     if source.starts_with("transcript:") {
         1.0
     } else {
-        1.35
+        1.8
     }
 }
 

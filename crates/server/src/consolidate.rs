@@ -39,6 +39,7 @@ pub struct ReplayOptions {
     pub min_turns: usize,
     pub include_subagents: bool,
     pub concurrency: usize,
+    pub extract_procedures: bool,
     pub dry_run: bool,
 }
 
@@ -90,13 +91,13 @@ pub struct ExtractedProcedure {
     pub rationale: String,
 }
 
-const CONSOLIDATION_SYSTEM_PROMPT: &str = r#"You extract durable engineering and operations memories from coding/ops chat transcripts.
+const CONSOLIDATION_SYSTEM_PROMPT: &str = r#"You extract only high-signal, genuinely novel durable memories from coding/ops chat transcripts.
 Return ONLY valid JSON matching this schema (no markdown commentary):
 {
   "facts": [
     {
       "title": "Short specific title",
-      "body": "Concise self-contained fact, decision, schema detail, or user correction",
+      "body": "Concise self-contained fact, decision, schema detail, or explicit user correction",
       "memory_type": "semantic",
       "scope": "fraud-ops",
       "tags": ["tag1"],
@@ -106,21 +107,20 @@ Return ONLY valid JSON matching this schema (no markdown commentary):
   "procedures": [
     {
       "title": "Short procedural rule title",
-      "body": "Step-by-step workflow, triage checklist, or operational rule learned from this session",
+      "body": "Step-by-step workflow or standing rule explicitly stated or corrected by the user",
       "scope": "fraud-ops",
       "tags": ["workflow"],
       "supersedes_slug": null,
-      "rationale": "Why this procedure matters or what correction triggered it"
+      "rationale": "What explicit user correction triggered this rule"
     }
   ]
 }
 Rules:
-- Put factual knowledge, codebase gotchas, architecture decisions, and user corrections in "facts".
-- Put repeatable workflows, triage steps, fraud/dispute playbooks, and "always do X before Y" rules in "procedures".
+- Extract AT MOST 3 facts per chunk. Return {"facts": [], "procedures": []} if nothing genuinely new and durable was learned.
+- NEVER extract facts that merely restate, paraphrase, or tangentially reference something already covered in Existing Memories.
+- Only include a procedure if the user explicitly stated a standing rule or corrected an agent workflow; otherwise return "procedures": [].
 - Choose "scope" strictly from the Allowed Scopes list provided in the user prompt (use "fraud-ops" for fraud, disputes, Sardine, Rain card risk, abuse, chargebacks, or fraud-ops workflows).
-- If a fact or procedure corrects/replaces one of the Existing Memories provided below, set "supersedes_slug" to that existing memory's exact slug.
-- Omit ephemeral chatter, one-off typos, and anything already accurately captured in Existing Memories.
-- If nothing durable was learned, return {"facts": [], "procedures": []}."#;
+- If a fact corrects or replaces one of the Existing Memories provided below, set "supersedes_slug" to that existing memory's exact slug."#;
 
 pub async fn replay_transcripts(
     state: &AppState,
@@ -396,23 +396,25 @@ async fn consolidate_ready_transcript(
             facts_created += 1;
         }
 
-        for proc_item in payload.procedures {
-            if proc_item.title.trim().is_empty() || proc_item.body.trim().is_empty() {
-                continue;
+        if opts.extract_procedures {
+            for proc_item in payload.procedures {
+                if proc_item.title.trim().is_empty() || proc_item.body.trim().is_empty() {
+                    continue;
+                }
+                let item_scope =
+                    resolve_item_scope(proc_item.scope.as_deref(), default_scope, allowed_scopes);
+                state.engine.queue_procedure(QueueProcedureInput {
+                    title: proc_item.title,
+                    body: proc_item.body,
+                    scope: item_scope,
+                    visibility: opts.visibility,
+                    source: source_tag.clone(),
+                    tags: proc_item.tags,
+                    supersedes_slug: proc_item.supersedes_slug.filter(|s| !s.trim().is_empty()),
+                    rationale: proc_item.rationale,
+                })?;
+                procedures_queued += 1;
             }
-            let item_scope =
-                resolve_item_scope(proc_item.scope.as_deref(), default_scope, allowed_scopes);
-            state.engine.queue_procedure(QueueProcedureInput {
-                title: proc_item.title,
-                body: proc_item.body,
-                scope: item_scope,
-                visibility: opts.visibility,
-                source: source_tag.clone(),
-                tags: proc_item.tags,
-                supersedes_slug: proc_item.supersedes_slug.filter(|s| !s.trim().is_empty()),
-                rationale: proc_item.rationale,
-            })?;
-            procedures_queued += 1;
         }
 
         state.engine.upsert_watermark(&IngestionWatermark {
