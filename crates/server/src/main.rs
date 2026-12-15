@@ -166,6 +166,11 @@ enum ReviewAction {
         #[arg(long, default_value = "default")]
         policy: String,
     },
+    Keep {
+        id: String,
+        #[arg(long, default_value = "default")]
+        policy: String,
+    },
     Reject {
         id: String,
         #[arg(long, default_value = "default")]
@@ -315,6 +320,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     state
                         .engine
                         .approve_procedure(&id, resolved.visibility, &scope_refs, None)?;
+                if state.embedder.is_enabled() {
+                    let excerpt: String = rec.body.chars().take(1800).collect();
+                    let text = format!("{}\n\n{}", rec.title, excerpt);
+                    if let Ok(Some(vec)) = state.embedder.embed(&text).await {
+                        let _ = state.engine.upsert_embedding(
+                            &rec.id,
+                            state.embedder.model_name(),
+                            &vec,
+                        );
+                    }
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "procedure": proc_item,
+                        "memory": rec,
+                    }))?
+                );
+            }
+            ReviewAction::Keep { id, policy } => {
+                let resolved = state.config.resolve_policy(&policy)?;
+                let scope_refs: Vec<&str> =
+                    resolved.read_scopes.iter().map(String::as_str).collect();
+                let (proc_item, rec) =
+                    state
+                        .engine
+                        .keep_procedure(&id, resolved.visibility, &scope_refs, None)?;
                 if state.embedder.is_enabled() {
                     let excerpt: String = rec.body.chars().take(1800).collect();
                     let text = format!("{}\n\n{}", rec.title, excerpt);

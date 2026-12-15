@@ -1688,6 +1688,51 @@ impl MemoryEngine {
         Ok((proc_item, rec))
     }
 
+    pub fn keep_procedure(
+        &self,
+        id: &str,
+        max_visibility: Visibility,
+        allowed_scopes: &[&str],
+        embedding: Option<(&str, &[f32])>,
+    ) -> Result<(PendingProcedure, MemoryRecord), MemoryError> {
+        let mut proc_item = self.load_pending_procedure(id, allowed_scopes)?;
+        if proc_item.status != "pending" {
+            return Err(MemoryError::BadRequest(format!(
+                "procedure '{id}' is already {}",
+                proc_item.status
+            )));
+        }
+        if proc_item.visibility > max_visibility {
+            return Err(MemoryError::NotFound(format!("pending procedure '{id}'")));
+        }
+
+        let input = RememberInput {
+            title: proc_item.title.clone(),
+            body: proc_item.body.clone(),
+            memory_type: MemoryType::Semantic,
+            visibility: proc_item.visibility,
+            source: proc_item.source.clone(),
+            scope: Some(proc_item.scope.clone()),
+            tags: proc_item.tags.clone(),
+            links: vec![],
+            slug: None,
+            valid_from: None,
+        };
+        let rec = self.remember_in_scope(max_visibility, &proc_item.scope, input, embedding)?;
+
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = self.conn.lock().expect("memory db lock poisoned");
+            conn.execute(
+                "UPDATE pending_procedures SET status = 'kept', decided_at = ?2 WHERE id = ?1",
+                params![id, now],
+            )?;
+        }
+        proc_item.status = "kept".into();
+        proc_item.decided_at = Some(now);
+        Ok((proc_item, rec))
+    }
+
     pub fn reject_procedure(
         &self,
         id: &str,
