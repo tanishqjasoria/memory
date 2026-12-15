@@ -444,6 +444,18 @@ async fn tool_review_decide(
             }
             Ok(json!({ "procedure": proc_item, "memory": rec }))
         }
+        "keep" => {
+            let (proc_item, rec) = state
+                .engine
+                .keep_procedure(id, policy.visibility, &scope_refs, None)
+                .map_err(|e| e.to_string())?;
+            if let Some(vec) = maybe_embed(&state.embedder, &rec.title, &rec.body).await {
+                let _ = state
+                    .engine
+                    .upsert_embedding(&rec.id, state.embedder.model_name(), &vec);
+            }
+            Ok(json!({ "procedure": proc_item, "memory": rec }))
+        }
         "reject" => {
             let proc_item = state
                 .engine
@@ -452,7 +464,7 @@ async fn tool_review_decide(
             Ok(json!({ "procedure": proc_item }))
         }
         other => Err(format!(
-            "invalid decision '{other}'; expected 'approve' or 'reject'"
+            "invalid decision '{other}'; expected 'approve', 'keep' or 'reject'"
         )),
     }
 }
@@ -610,7 +622,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+                    "status": { "type": "string", "enum": ["pending", "approved", "kept", "rejected"] },
                     "scopes": { "type": "array", "items": { "type": "string" } },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
                 }
@@ -618,12 +630,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "memory_review_decide",
-            "description": "Approve or reject a queued procedural rule by id. Approving promotes it into active memory (superseding if specified).",
+            "description": "Decide a queued item by id. 'approve' stores it and supersedes the memory it matched, 'keep' stores it alongside that memory, 'reject' discards it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": { "type": "string" },
-                    "decision": { "type": "string", "enum": ["approve", "reject"] }
+                    "decision": { "type": "string", "enum": ["approve", "keep", "reject"] }
                 },
                 "required": ["id", "decision"]
             }
